@@ -1,0 +1,300 @@
+// ---------------------------------------------------------------------------
+// Connection registration and outbox enqueueing.
+//
+// Enqueue is deliberately cheap and never calls out to the vendor: it writes the
+// event and returns. Delivery is the dispatcher's job. That is what stops a slow
+// or broken accounting system from holding up a pay run.
+// ---------------------------------------------------------------------------
+using System.Text.Json;
+using Integration.Hub.Api.Domain;
+using Integration.Hub.Api.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Payroll.Platform;
+
+namespace Integration.Hub.Api.Application;
+
+// --- Requests / responses ---------------------------------------------------
+
+public sealed record CreateConnectionRequest
+{
+    public string Kind { get; init; } = string.Empty;
+    public string Vendor { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string BaseUrl { get; init; } = string.Empty;
+    public string CredentialReference { get; init; } = string.Empty;
+    public JsonElement? Settings { get; init; }
+}
+
+public sealed record EnqueueEventRequest
+{
+    public Guid ConnectionId { get; init; }
+    public string EventType { get; init; } = string.Empty;
+    public string DedupeKey { get; init; } = string.Empty;
+    public JsonElement Payload { get; init; }
+}
+
+public sealed record ConnectionResponse(
+    Guid Id, Guid TenantId, string Kind, string Status, string Vendor, string DisplayName,
+    string BaseUrl, string CredentialReference, bool SecretConfigured,
+    DateTimeOffset? LastCheckedAt, string? LastCheckError,
+    DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+
+public sealed record EventResponse(
+    Guid Id, Guid TenantId, Guid ConnectionId, string EventType, string Status,
+    string DedupeKey, int Attempts, DateTimeOffset? NextAttemptAt, string? LastError,
+    DateTimeOffset? DeliveredAt, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+
+public sealed record AttemptResponse(
+    Guid Id, int AttemptNumber, bool Succeeded, int? HttpStatusCode,
+    string Detail, int DurationMs, DateTimeOffset OccurredAt);
+
+// --- Service ----------------------------------------------------------------
+
+public sealed class IntegrationService(
+    IntegrationDbContext db,
+    IConnectorFactory connectors,
+    ISecretResolver secrets,
+    TenantContext tenant,
+    ILogger<IntegrationService> logger)
+{
+    public async Task<ConnectionResponse> CreateConnectionAsync(
+        CreateConnectionRequest request, CancellationToken ct)
+    {
+        if (!Enum.TryParse<ConnectionKind>(request.Kind, ignoreCase: true, out var kind))
+        {
+            throw ApiException.BadRequest(
+                $"Unknown connection kind '{request.Kind}'. Valid values: " +
+                string.Join(", ", Enum.GetNames<ConnectionKind>()));
+        }
+
+        if (!Uri.TryCreate(request.BaseUrl, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw ApiException.BadRequest("BaseUrl must be an absolute http or https URL.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.CredentialReference))
+        {
+            throw ApiException.BadRequest("CredentialReference is required.");
+        }
+
+        // Refuse anything that looks like a secret pasted into the reference
+        // field. The reference is a lookup key; the secret lives in the store.
+        if (request.CredentialReference.Length > 128)
+        {
+            throw ApiException.BadRequest(
+                "CredentialReference must be a lookup key, not a secret value.");
+        }
+
+        var duplicate = await db.Connections.AnyAsync(
+            c => c.Kind == kind && c.Vendor == request.Vendor.ToLowerInvariant(), ct);
+
+        if (duplicate)
+        {
+            throw ApiException.Conflict(
+                $"A {kind} connection for vendor '{request.Vendor}' already exists for this tenant.");
+        }
+
+        var connection = new IntegrationConnection
+        {
+            TenantId = tenant.TenantId,
+            Kind = kind,
+            Status = ConnectionStatus.Pending,
+            Vendor = request.Vendor.Trim().ToLowerInvariant(),
+            DisplayName = string.IsNullOrWhiteSpace(request.DisplayName)
+                ? request.Vendor.Trim()
+                : request.DisplayName.Trim(),
+            BaseUrl = request.BaseUrl.TrimEnd('/'),
+            CredentialReference = request.CredentialReference.Trim(),
+            Settings = request.Settings?.GetRawText() ?? "{}",
+            CreatedByUserId = tenant.UserId,
+        };
+
+        db.Connections.Add(connection);
+        await db.SaveChangesAsync(ct);
+
+        logger.LogInformation("integration.connection_created {ConnectionId} {Vendor} {Kind}",
+            connection.Id, connection.Vendor, connection.Kind);
+
+        return ToResponse(connection);
+    }
+
+    public async Task<ConnectionResponse> TestConnectionAsync(Guid id, CancellationToken ct)
+    {
+        var connection = await LoadConnectionAsync(id, ct);
+
+        if (connection.Status == ConnectionStatus.Disabled)
+        {
+            throw ApiException.Conflict("Connection is disabled.");
+        }
+
+        var result = await connectors.For(connection).TestAsync(connection, ct);
+
+        connection.LastCheckedAt = DateTimeOffset.UtcNow;
+        connection.LastCheckError = result.Succeeded ? null : result.Detail;
+        connection.Status = result.Succeeded ? ConnectionStatus.Active : ConnectionStatus.Unreachable;
+        connection.UpdatedAt = DateTimeOffset.UtcNow;
+
+        await db.SaveChangesAsync(ct);
+        return ToResponse(connection);
+    }
+
+    public async Task<IReadOnlyList<ConnectionResponse>> ListConnectionsAsync(CancellationToken ct)
+    {
+        var rows = await db.Connections.AsNoTracking()
+            .OrderBy(c => c.Kind).ThenBy(c => c.Vendor)
+            .ToListAsync(ct);
+
+        return rows.Select(ToResponse).ToArray();
+    }
+
+    public async Task<ConnectionResponse> GetConnectionAsync(Guid id, CancellationToken ct) =>
+        ToResponse(await LoadConnectionAsync(id, ct));
+
+    public async Task<EventResponse> EnqueueAsync(EnqueueEventRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.EventType))
+        {
+            throw ApiException.BadRequest("EventType is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.DedupeKey))
+        {
+            throw ApiException.BadRequest(
+                "DedupeKey is required. It is what prevents the same event being posted twice.");
+        }
+
+        var connection = await LoadConnectionAsync(request.ConnectionId, ct);
+
+        if (connection.Status == ConnectionStatus.Disabled)
+        {
+            throw ApiException.Conflict("Connection is disabled; events cannot be enqueued for it.");
+        }
+
+        var existing = await db.Events.FirstOrDefaultAsync(
+            e => e.ConnectionId == connection.Id && e.DedupeKey == request.DedupeKey, ct);
+
+        if (existing is not null)
+        {
+            // Enqueueing the same natural key again returns the original event
+            // rather than creating a second one. Same reasoning as Idempotency-Key
+            // on the payroll API: an upstream retry must not double-post a journal.
+            logger.LogInformation("integration.event_deduplicated {EventId} {DedupeKey}",
+                existing.Id, existing.DedupeKey);
+            return ToResponse(existing);
+        }
+
+        var evt = new IntegrationEvent
+        {
+            TenantId = tenant.TenantId,
+            ConnectionId = connection.Id,
+            EventType = request.EventType.Trim(),
+            Status = EventStatus.Pending,
+            Payload = request.Payload.ValueKind == JsonValueKind.Undefined
+                ? "{}"
+                : request.Payload.GetRawText(),
+            DedupeKey = request.DedupeKey.Trim(),
+            NextAttemptAt = DateTimeOffset.UtcNow,
+            CreatedByUserId = tenant.UserId,
+        };
+
+        db.Events.Add(evt);
+        await db.SaveChangesAsync(ct);
+
+        logger.LogInformation("integration.event_enqueued {EventId} {EventType}", evt.Id, evt.EventType);
+        return ToResponse(evt);
+    }
+
+    public async Task<IReadOnlyList<EventResponse>> ListEventsAsync(
+        Guid? connectionId, string? status, CancellationToken ct)
+    {
+        var query = db.Events.AsNoTracking().AsQueryable();
+
+        if (connectionId.HasValue)
+        {
+            query = query.Where(e => e.ConnectionId == connectionId.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            if (!Enum.TryParse<EventStatus>(status, ignoreCase: true, out var parsed))
+            {
+                throw ApiException.BadRequest(
+                    $"Unknown status '{status}'. Valid values: " +
+                    string.Join(", ", Enum.GetNames<EventStatus>()));
+            }
+
+            query = query.Where(e => e.Status == parsed);
+        }
+
+        var rows = await query.OrderByDescending(e => e.CreatedAt).Take(200).ToListAsync(ct);
+        return rows.Select(ToResponse).ToArray();
+    }
+
+    public async Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct) =>
+        ToResponse(await LoadEventAsync(id, ct));
+
+    public async Task<IReadOnlyList<AttemptResponse>> GetAttemptsAsync(Guid id, CancellationToken ct)
+    {
+        _ = await LoadEventAsync(id, ct);
+
+        var rows = await db.DeliveryAttempts.AsNoTracking()
+            .Where(a => a.EventId == id)
+            .OrderBy(a => a.AttemptNumber)
+            .ToListAsync(ct);
+
+        return rows.Select(a => new AttemptResponse(
+            a.Id, a.AttemptNumber, a.Succeeded, a.HttpStatusCode,
+            a.Detail, a.DurationMs, a.OccurredAt)).ToArray();
+    }
+
+    /// <summary>Puts a failed or abandoned event back in the queue, attempts reset.</summary>
+    public async Task<EventResponse> ReplayAsync(Guid id, CancellationToken ct)
+    {
+        var evt = await LoadEventAsync(id, ct);
+
+        if (evt.Status == EventStatus.Delivered)
+        {
+            throw ApiException.Conflict(
+                "Event has already been delivered. Enqueue a new event rather than replaying this one.");
+        }
+
+        if (evt.Status == EventStatus.Delivering)
+        {
+            throw ApiException.Conflict("Event is currently being delivered.");
+        }
+
+        evt.Status = EventStatus.Pending;
+        evt.Attempts = 0;
+        evt.NextAttemptAt = DateTimeOffset.UtcNow;
+        evt.LastError = null;
+        evt.UpdatedAt = DateTimeOffset.UtcNow;
+
+        await db.SaveChangesAsync(ct);
+        logger.LogInformation("integration.event_replayed {EventId}", evt.Id);
+
+        return ToResponse(evt);
+    }
+
+    // --- internals ----------------------------------------------------------
+
+    private async Task<IntegrationConnection> LoadConnectionAsync(Guid id, CancellationToken ct) =>
+        await db.Connections.FirstOrDefaultAsync(c => c.Id == id, ct)
+        ?? throw ApiException.NotFound($"Connection {id} was not found.");
+
+    private async Task<IntegrationEvent> LoadEventAsync(Guid id, CancellationToken ct) =>
+        await db.Events.FirstOrDefaultAsync(e => e.Id == id, ct)
+        ?? throw ApiException.NotFound($"Event {id} was not found.");
+
+    private ConnectionResponse ToResponse(IntegrationConnection c) => new(
+        c.Id, c.TenantId, c.Kind.ToString(), c.Status.ToString(), c.Vendor, c.DisplayName,
+        c.BaseUrl, c.CredentialReference,
+        // Tells an operator whether a secret is present without ever returning it.
+        secrets.Resolve(c.CredentialReference) is not null,
+        c.LastCheckedAt, c.LastCheckError, c.CreatedAt, c.UpdatedAt);
+
+    private static EventResponse ToResponse(IntegrationEvent e) => new(
+        e.Id, e.TenantId, e.ConnectionId, e.EventType, e.Status.ToString(),
+        e.DedupeKey, e.Attempts, e.NextAttemptAt, e.LastError,
+        e.DeliveredAt, e.CreatedAt, e.UpdatedAt);
+}

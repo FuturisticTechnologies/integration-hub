@@ -1,0 +1,128 @@
+// ---------------------------------------------------------------------------
+// Integration API surface. Path-versioned at /api/v1, permission-gated per
+// operation, and honouring Idempotency-Key on creates - the same conventions as
+// the payroll API in docs/06-api-design.md.
+// ---------------------------------------------------------------------------
+using Integration.Hub.Api.Application;
+using Integration.Hub.Api.Infrastructure;
+using Payroll.Platform;
+
+namespace Integration.Hub.Api.Endpoints;
+
+public static class IntegrationEndpoints
+{
+    public const string ReadPolicy = "integrations:read";
+    public const string ManagePolicy = "integrations:manage";
+
+    public static IEndpointRouteBuilder MapIntegrationEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/integrations").WithTags("integrations").RequireAuthorization();
+
+        // --- Connections ----------------------------------------------------
+
+        group.MapGet("/connections", async (IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.ListConnectionsAsync(ct)))
+            .RequireAuthorization(ReadPolicy)
+            .WithName("ListConnections")
+            .WithSummary("Registered HRMS and accounting connections for the current tenant.");
+
+        group.MapPost("/connections", async (
+                CreateConnectionRequest request,
+                HttpContext http,
+                IntegrationService service,
+                IntegrationDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+            {
+                var replay = await idempotency.TryReplayAsync(db, http.Request, tenant.TenantId, request, ct);
+                if (replay is not null)
+                {
+                    return Results.Content(replay.Body, "application/json", statusCode: replay.StatusCode);
+                }
+
+                var result = await service.CreateConnectionAsync(request, ct);
+
+                await idempotency.RecordAsync(
+                    db, http.Request, tenant.TenantId, request, StatusCodes.Status201Created, result, ct);
+
+                return Results.Created($"/api/v1/integrations/connections/{result.Id}", result);
+            })
+            .RequireAuthorization(ManagePolicy)
+            .WithName("CreateConnection")
+            .WithSummary("Register a connection. Stores a credential reference, never the secret.");
+
+        group.MapGet("/connections/{id:guid}", async (
+                Guid id, IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.GetConnectionAsync(id, ct)))
+            .RequireAuthorization(ReadPolicy)
+            .WithName("GetConnection");
+
+        group.MapPost("/connections/{id:guid}/test", async (
+                Guid id, IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.TestConnectionAsync(id, ct)))
+            .RequireAuthorization(ManagePolicy)
+            .WithName("TestConnection")
+            .WithSummary("Probe the remote system and record the outcome on the connection.");
+
+        // --- Events ---------------------------------------------------------
+
+        group.MapPost("/events", async (
+                EnqueueEventRequest request,
+                HttpContext http,
+                IntegrationService service,
+                IntegrationDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+            {
+                var replay = await idempotency.TryReplayAsync(db, http.Request, tenant.TenantId, request, ct);
+                if (replay is not null)
+                {
+                    return Results.Content(replay.Body, "application/json", statusCode: replay.StatusCode);
+                }
+
+                var result = await service.EnqueueAsync(request, ct);
+
+                await idempotency.RecordAsync(
+                    db, http.Request, tenant.TenantId, request, StatusCodes.Status202Accepted, result, ct);
+
+                // 202: recorded, not yet delivered. Delivery is the dispatcher's job.
+                return Results.Accepted($"/api/v1/integrations/events/{result.Id}", result);
+            })
+            .RequireAuthorization(ManagePolicy)
+            .WithName("EnqueueEvent")
+            .WithSummary("Enqueue an outbound event. Returns immediately; delivery is asynchronous.");
+
+        group.MapGet("/events", async (
+                IntegrationService service,
+                CancellationToken ct,
+                Guid? connectionId = null,
+                string? status = null) =>
+                Results.Ok(await service.ListEventsAsync(connectionId, status, ct)))
+            .RequireAuthorization(ReadPolicy)
+            .WithName("ListEvents");
+
+        group.MapGet("/events/{id:guid}", async (
+                Guid id, IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.GetEventAsync(id, ct)))
+            .RequireAuthorization(ReadPolicy)
+            .WithName("GetEvent");
+
+        group.MapGet("/events/{id:guid}/attempts", async (
+                Guid id, IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.GetAttemptsAsync(id, ct)))
+            .RequireAuthorization(ReadPolicy)
+            .WithName("GetEventAttempts")
+            .WithSummary("Append-only record of every delivery attempt and what the remote said.");
+
+        group.MapPost("/events/{id:guid}/replay", async (
+                Guid id, IntegrationService service, CancellationToken ct) =>
+                Results.Ok(await service.ReplayAsync(id, ct)))
+            .RequireAuthorization(ManagePolicy)
+            .WithName("ReplayEvent")
+            .WithSummary("Reset a failed or abandoned event and re-queue it.");
+
+        return app;
+    }
+}
