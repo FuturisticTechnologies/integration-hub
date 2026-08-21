@@ -1,0 +1,150 @@
+// ---------------------------------------------------------------------------
+// Integration hub domain.
+//
+// Covers requirement 2.3: "Integration capability with external HRMS and
+// accounting platforms." Outbound work uses the outbox pattern - an event is
+// recorded first and delivered afterwards, so a connector being down never
+// blocks or rolls back a pay run.
+// ---------------------------------------------------------------------------
+namespace Integration.Hub.Api.Domain;
+
+public enum ConnectionKind
+{
+    /// <summary>Inbound: starters, leavers and employee changes.</summary>
+    Hrms = 1,
+
+    /// <summary>Outbound: payroll journals and liabilities.</summary>
+    Accounting = 2,
+}
+
+public enum ConnectionStatus
+{
+    /// <summary>Registered but never successfully reached.</summary>
+    Pending = 0,
+    Active = 1,
+
+    /// <summary>Last check failed. Deliveries still queue, they do not vanish.</summary>
+    Unreachable = 2,
+
+    /// <summary>Disabled by an operator. Deliveries are refused outright.</summary>
+    Disabled = 3,
+}
+
+public enum EventStatus
+{
+    Pending = 0,
+    Delivering = 1,
+    Delivered = 2,
+
+    /// <summary>Retryable. NextAttemptAt carries the backoff.</summary>
+    Failed = 3,
+
+    /// <summary>Out of attempts. Needs a human, will not retry on its own.</summary>
+    Abandoned = 4,
+}
+
+/// <summary>
+/// A tenant's link to one external system.
+///
+/// Note what is NOT stored here: the credential itself. Only a reference to it
+/// is held, resolved at delivery time from the secret store. Each tenant gets
+/// its own principal rather than a shared pool connection - the constraint
+/// Kamini raised when RLS was chosen back in M0.
+/// </summary>
+public sealed class IntegrationConnection
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+
+    public ConnectionKind Kind { get; set; }
+    public ConnectionStatus Status { get; set; } = ConnectionStatus.Pending;
+
+    /// <summary>Free-form vendor key, e.g. "xero", "sage", "bamboohr".</summary>
+    public string Vendor { get; set; } = string.Empty;
+
+    public string DisplayName { get; set; } = string.Empty;
+    public string BaseUrl { get; set; } = string.Empty;
+
+    /// <summary>Lookup key in the secret store. Never the secret.</summary>
+    public string CredentialReference { get; set; } = string.Empty;
+
+    /// <summary>Vendor-specific settings as JSON, e.g. ledger account codes.</summary>
+    public string Settings { get; set; } = "{}";
+
+    public DateTimeOffset? LastCheckedAt { get; set; }
+    public string? LastCheckError { get; set; }
+
+    public Guid CreatedByUserId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>One thing that happened and needs telling to an external system.</summary>
+public sealed class IntegrationEvent
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid ConnectionId { get; set; }
+
+    /// <summary>e.g. "pay_run.committed", "employee.starter", "employee.leaver".</summary>
+    public string EventType { get; set; } = string.Empty;
+
+    public EventStatus Status { get; set; } = EventStatus.Pending;
+    public string Payload { get; set; } = "{}";
+
+    /// <summary>
+    /// Caller-supplied natural key. Unique per tenant + connection, so the same
+    /// pay run cannot be posted to the same ledger twice however many times the
+    /// upstream retries.
+    /// </summary>
+    public string DedupeKey { get; set; } = string.Empty;
+
+    public int Attempts { get; set; }
+    public DateTimeOffset? NextAttemptAt { get; set; }
+    public string? LastError { get; set; }
+    public DateTimeOffset? DeliveredAt { get; set; }
+
+    public Guid CreatedByUserId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>
+/// Append-only record of every delivery attempt. Insert and read only - this is
+/// the evidence trail for "we did tell your accounting system, here is when and
+/// what it said back".
+/// </summary>
+public sealed class DeliveryAttempt
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid EventId { get; set; }
+    public Guid TenantId { get; set; }
+
+    public int AttemptNumber { get; set; }
+    public int? HttpStatusCode { get; set; }
+    public bool Succeeded { get; set; }
+
+    /// <summary>Truncated response or error, safe to show a payroll admin.</summary>
+    public string Detail { get; set; } = string.Empty;
+
+    public int DurationMs { get; set; }
+    public DateTimeOffset OccurredAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public static class DeliveryPolicy
+{
+    public const int MaxAttempts = 6;
+
+    /// <summary>
+    /// Exponential backoff capped at 30 minutes: 1, 2, 4, 8, 16, 30.
+    /// Capped because an accounting system that has been down for half an hour
+    /// is an incident, not something to keep quietly retrying into next week.
+    /// </summary>
+    public static TimeSpan BackoffFor(int attempt)
+    {
+        var minutes = Math.Pow(2, Math.Clamp(attempt - 1, 0, 5));
+        return TimeSpan.FromMinutes(Math.Min(minutes, 30));
+    }
+
+    public static bool ShouldRetry(int attempts) => attempts < MaxAttempts;
+}
