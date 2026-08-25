@@ -53,6 +53,8 @@ public sealed record EventResponse(
     string DedupeKey, int Attempts, DateTimeOffset? NextAttemptAt, string? LastError,
     DateTimeOffset? DeliveredAt, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 
+public sealed record EventPage(IReadOnlyList<EventResponse> Items, string? NextCursor);
+
 public sealed record AttemptResponse(
     Guid Id, int AttemptNumber, bool Succeeded, int? HttpStatusCode,
     string Detail, int DurationMs, DateTimeOffset OccurredAt);
@@ -361,8 +363,13 @@ public sealed class IntegrationService(
         return ToResponse(evt);
     }
 
-    public async Task<IReadOnlyList<EventResponse>> ListEventsAsync(
-        Guid? connectionId, string? status, CancellationToken ct)
+    /// <summary>
+    /// Newest-first keyset page over (CreatedAt, Id). The cursor is the last row
+    /// returned, so events arriving later sort ahead of it and never shift a page.
+    /// </summary>
+    public async Task<EventPage> ListEventsAsync(
+        Guid? connectionId, string? status, string? eventType, string? dedupeKey,
+        DateTimeOffset? from, DateTimeOffset? to, string? cursor, int? limit, CancellationToken ct)
     {
         var query = db.Events.AsNoTracking().AsQueryable();
 
@@ -383,8 +390,68 @@ public sealed class IntegrationService(
             query = query.Where(e => e.Status == parsed);
         }
 
-        var rows = await query.OrderByDescending(e => e.CreatedAt).Take(200).ToListAsync(ct);
-        return rows.Select(ToResponse).ToArray();
+        if (!string.IsNullOrWhiteSpace(eventType))
+        {
+            var type = eventType.Trim();
+            query = query.Where(e => e.EventType == type);
+        }
+
+        if (!string.IsNullOrWhiteSpace(dedupeKey))
+        {
+            var key = dedupeKey.Trim();
+            query = query.Where(e => e.DedupeKey == key);
+        }
+
+        if (from.HasValue)
+        {
+            query = query.Where(e => e.CreatedAt >= from.Value);
+        }
+
+        if (to.HasValue)
+        {
+            query = query.Where(e => e.CreatedAt <= to.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(cursor))
+        {
+            var (at, id) = DecodeCursor(cursor);
+            query = query.Where(e => e.CreatedAt < at || (e.CreatedAt == at && e.Id.CompareTo(id) < 0));
+        }
+
+        var size = Math.Clamp(limit ?? 50, 1, 200);
+        var rows = await query
+            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+            .Take(size + 1)
+            .ToListAsync(ct);
+
+        var hasMore = rows.Count > size;
+        if (hasMore)
+        {
+            rows.RemoveAt(size);
+        }
+
+        var next = hasMore ? EncodeCursor(rows[^1]) : null;
+        return new EventPage(rows.Select(ToResponse).ToArray(), next);
+    }
+
+    private static string EncodeCursor(IntegrationEvent e) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{e.CreatedAt.UtcTicks}|{e.Id}"))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static (DateTimeOffset At, Guid Id) DecodeCursor(string cursor)
+    {
+        try
+        {
+            var padded = cursor.Replace('-', '+').Replace('_', '/');
+            padded = padded.PadRight(padded.Length + (4 - padded.Length % 4) % 4, '=');
+            var parts = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(padded)).Split('|');
+            return (new DateTimeOffset(long.Parse(parts[0]), TimeSpan.Zero), Guid.Parse(parts[1]));
+        }
+        catch (Exception ex) when (ex is FormatException or IndexOutOfRangeException
+                                       or ArgumentException or OverflowException)
+        {
+            throw ApiException.BadRequest("Invalid cursor.");
+        }
     }
 
     public async Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct) =>

@@ -141,10 +141,23 @@ public static class IntegrationEndpoints
                 IntegrationService service,
                 CancellationToken ct,
                 Guid? connectionId = null,
-                string? status = null) =>
-                Results.Ok(await service.ListEventsAsync(connectionId, status, ct)))
+                string? status = null,
+                string? eventType = null,
+                string? dedupeKey = null,
+                DateTimeOffset? from = null,
+                DateTimeOffset? to = null,
+                string? cursor = null,
+                int? limit = null) =>
+                Results.Ok(await service.ListEventsAsync(
+                    connectionId, status, eventType, dedupeKey, from, to, cursor, limit, ct)))
             .RequireAuthorization(ReadPolicy)
-            .WithName("ListEvents");
+            .WithName("ListEvents")
+            .WithSummary("Events newest first, cursor-paginated.")
+            .WithDescription(
+                "Filters: connectionId, status, eventType, dedupeKey (exact), from/to (createdAt, inclusive). " +
+                "limit is 1-200 (default 50). The response is { items, nextCursor }; pass nextCursor back as " +
+                "'cursor' for the next page. nextCursor is null on the last page. Pages stay stable while new " +
+                "events arrive because the cursor anchors on the last row returned.");
 
         group.MapGet("/events/{id:guid}", async (
                 Guid id, IntegrationService service, CancellationToken ct) =>
