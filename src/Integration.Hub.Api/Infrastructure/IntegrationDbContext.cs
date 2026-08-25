@@ -71,6 +71,10 @@ public sealed class IntegrationDbContext(
             // Drives the dispatcher's "what is due now" query.
             e.HasIndex(x => new { x.Status, x.NextAttemptAt });
 
+            // Drives the events list: newest-first keyset paging, optionally by type.
+            e.HasIndex(x => new { x.TenantId, x.ConnectionId, x.CreatedAt, x.Id });
+            e.HasIndex(x => new { x.TenantId, x.ConnectionId, x.EventType, x.CreatedAt });
+
             e.HasOne<IntegrationConnection>()
                 .WithMany()
                 .HasForeignKey(x => x.ConnectionId)
