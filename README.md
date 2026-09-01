@@ -53,7 +53,7 @@ its own principal rather than a shared pool connection — the constraint raised
 when row-level security was chosen during mobilisation.
 
 `ISecretResolver` is the seam: the shipped `ConfigurationSecretResolver` reads
-`Secrets:<reference>` from configuration (so `Secrets__xero-tenant-a` as an
+`Secrets:<tenant_id>:<reference>` from configuration (so `Secrets__<tenant_id>__xero` as an
 environment variable works). Swap it for a vault-backed implementation in
 staging and production.
 
@@ -144,7 +144,7 @@ all:
 | `PlatformAuth:SecretKey` | `change-me-in-production-this-must-be-at-least-32-chars` | Equals the payroll API's default `APP_SECRET_KEY` |
 | `Connectors:SimulateWhenUnconfigured` | `true` | A connection with no secret gets a **simulated** delivery, logged as such, so the outbox works without a vendor sandbox |
 | `Connectors:DispatchIntervalSeconds` | `15` | How often the dispatcher looks for due events |
-| `Secrets:<credential_reference>` | none | The secret for a connection, looked up by its `credential_reference`. Once one is set, that connection's deliveries are real: a Bearer-authenticated, HMAC-signed `POST` to its `base_url` |
+| `Secrets:<tenant_id>:<credential_reference>` | none | The secret for a connection, looked up for the owning tenant by its `credential_reference`. Once one is set, that connection's deliveries are real: a Bearer-authenticated, HMAC-signed `POST` to its `base_url` |
 
 Override any of them with environment variables, using a double underscore for
 nesting (`ConnectionStrings__Postgres`, `PlatformAuth__SecretKey`,

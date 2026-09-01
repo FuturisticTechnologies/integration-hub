@@ -321,7 +321,7 @@ public sealed class IntegrationService(
         c.Id, c.TenantId, c.Kind.ToString(), c.Status.ToString(), c.Vendor, c.DisplayName,
         c.BaseUrl, c.CredentialReference,
         // Tells an operator whether a secret is present without ever returning it.
-        secrets.Resolve(c.CredentialReference) is not null,
+        secrets.Resolve(c.TenantId, c.CredentialReference) is not null,
         c.LastCheckedAt, c.LastCheckError, c.CreatedAt, c.UpdatedAt);
 
     private static EventResponse ToResponse(IntegrationEvent e) => new(
