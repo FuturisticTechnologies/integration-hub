@@ -27,6 +27,54 @@ public class DeliveryPolicyTests
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(-100)]
+    [InlineData(int.MinValue)]
+    public void Treats_a_non_positive_attempt_as_the_first(int attempt)
+    {
+        // The floor has to hold at the extreme too. Clamping after subtracting
+        // would overflow here and return the 30 minute cap - the longest delay
+        // for the input most likely to mean "attempt not set".
+        Assert.Equal(TimeSpan.FromMinutes(1), DeliveryPolicy.BackoffFor(attempt));
+    }
+
+    [Theory]
+    [InlineData(int.MaxValue)]
+    [InlineData(int.MaxValue - 1)]
+    public void Stays_capped_at_the_top_of_the_int_range(int attempt) =>
+        Assert.Equal(TimeSpan.FromMinutes(30), DeliveryPolicy.BackoffFor(attempt));
+
+    [Fact]
+    public void Backoff_never_decreases_as_attempts_rise()
+    {
+        var previous = TimeSpan.Zero;
+        for (var attempt = 1; attempt <= 20; attempt++)
+        {
+            var delay = DeliveryPolicy.BackoffFor(attempt);
+            Assert.True(delay >= previous,
+                $"attempt {attempt} backed off less than attempt {attempt - 1}");
+            previous = delay;
+        }
+    }
+
+    [Fact]
+    public void Total_wait_across_the_attempt_ceiling_is_just_over_an_hour()
+    {
+        // 1 + 2 + 4 + 8 + 16 + 30 = 61 minutes. The assertion is really about
+        // the upper bound: an event either lands or reaches an operator within
+        // about an hour, rather than retrying into the next working day.
+        var total = TimeSpan.Zero;
+        for (var attempt = 1; attempt <= DeliveryPolicy.MaxAttempts; attempt++)
+        {
+            total += DeliveryPolicy.BackoffFor(attempt);
+        }
+
+        Assert.Equal(TimeSpan.FromMinutes(61), total);
+        Assert.True(total < TimeSpan.FromHours(2));
+    }
+
     [Fact]
     public void Stops_retrying_at_the_attempt_ceiling()
     {
