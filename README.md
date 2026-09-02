@@ -120,5 +120,5 @@ src/Integration.Hub.Api/
   Application/    connection + outbox service, background dispatcher
   Endpoints/      minimal-API route definitions
 migrations/       ordered SQL, applied on boot
-tests/            23 unit tests, no database required
+tests/            72 unit tests, no database required
 ```

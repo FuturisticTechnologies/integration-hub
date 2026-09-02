@@ -140,9 +140,16 @@ public static class DeliveryPolicy
     /// Capped because an accounting system that has been down for half an hour
     /// is an incident, not something to keep quietly retrying into next week.
     /// </summary>
+    /// <remarks>
+    /// The attempt is clamped before the subtraction. Clamping
+    /// <c>attempt - 1</c> instead overflows for a sufficiently negative
+    /// attempt: int.MinValue - 1 wraps to int.MaxValue, clamps to the top of
+    /// the range and returns the longest delay, which is the opposite of what
+    /// a floor on an unset attempt is meant to do.
+    /// </remarks>
     public static TimeSpan BackoffFor(int attempt)
     {
-        var minutes = Math.Pow(2, Math.Clamp(attempt - 1, 0, 5));
+        var minutes = Math.Pow(2, Math.Clamp(attempt, 1, MaxAttempts) - 1);
         return TimeSpan.FromMinutes(Math.Min(minutes, 30));
     }
 
