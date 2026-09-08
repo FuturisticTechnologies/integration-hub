@@ -57,7 +57,44 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.DictionaryKeyPolicy = JsonNamingPolicy.SnakeCaseLower;
     options.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
 });
-builder.Services.AddOpenApi();
+
+// The document's identity and the Swagger UI that renders it. See
+// Platform/PlatformOpenApi.cs - the generator stays Microsoft.AspNetCore.OpenApi.
+var apiInfo = new PlatformOpenApiInfo
+{
+    Title = "Integration Hub",
+    Version = ServiceInfo.Version,
+    Description =
+        """
+        Outbound and inbound integration between the PayrollFuturistic platform
+        and external HRMS and accounting systems: connection registration,
+        event enqueueing, and the delivery attempts made against each.
+
+        **Authentication.** This service issues no tokens of its own. Present the
+        access token from the payroll API's `POST /api/v1/auth/login`; it is
+        validated here with the same shared secret.
+
+        **Tenancy.** The tenant is taken from the token's `tenant_id` claim,
+        overridable with an `X-Tenant-ID` header, and enforced by Postgres
+        row-level security.
+
+        **Idempotency.** Send an `Idempotency-Key` header on the create
+        operations. The same key with the same body replays the original
+        response; the same key with a different body is rejected with 409, so a
+        retried request cannot enqueue the same event twice.
+
+        **Credentials.** Connections store a credential *reference* only. The
+        secret itself is resolved at delivery time and is never accepted or
+        returned by this API.
+        """,
+    TagDescriptions = new Dictionary<string, string>
+    {
+        ["integrations"] = "Connections, events and delivery attempts.",
+        ["system"] = "Liveness, readiness and service posture. No authentication required.",
+    },
+};
+
+builder.Services.AddPlatformOpenApi(apiInfo);
 
 var app = builder.Build();
 
@@ -90,7 +127,7 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
-app.MapOpenApi("/openapi.json");
+app.UsePlatformOpenApi(apiInfo);
 app.MapSystemEndpoints();
 app.MapIntegrationEndpoints();
 
@@ -98,7 +135,8 @@ app.MapGet("/", () => Results.Ok(new
 {
     name = ServiceInfo.Name,
     version = ServiceInfo.Version,
-    openapi = "/openapi.json",
+    openapi = PlatformOpenApi.DocumentPath,
+    docs = PlatformOpenApi.UiPath,
     health = "/api/v1/health",
 })).AllowAnonymous().ExcludeFromDescription();
 
