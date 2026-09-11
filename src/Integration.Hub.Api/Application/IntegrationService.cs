@@ -217,7 +217,26 @@ public sealed class IntegrationService(
         };
 
         db.Events.Add(evt);
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // A concurrent retry with the same key won the race and hit the unique
+            // index first. Return the winner's event rather than failing.
+            db.Entry(evt).State = EntityState.Detached;
+            var winner = await db.Events.AsNoTracking().FirstOrDefaultAsync(
+                e => e.ConnectionId == connection.Id && e.DedupeKey == dedupeKey, ct);
+            if (winner is null)
+            {
+                throw;
+            }
+
+            logger.LogInformation("integration.event_deduplicated {EventId} {DedupeKey}",
+                winner.Id, winner.DedupeKey);
+            return ToResponse(winner);
+        }
 
         logger.LogInformation("integration.event_enqueued {EventId} {EventType}", evt.Id, evt.EventType);
         return ToResponse(evt);
