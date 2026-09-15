@@ -58,8 +58,10 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      # One project per restore (two fail with MSB1008). The test project
+      # references the API, so restoring it restores both.
       - name: Restore
-        run: dotnet restore src/Integration.Hub.Api/Integration.Hub.Api.csproj tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj
+        run: dotnet restore tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj
 
       - name: Build
         run: dotnet build tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj --configuration Release --no-restore

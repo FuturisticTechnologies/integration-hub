@@ -134,12 +134,13 @@ git clone https://github.com/FuturisticTechnologies/national-insurance.git
 
 ### 3. Configure
 
-The committed `src/Integration.Hub.Api/appsettings.json` already holds working
-local defaults, so a first run needs no configuration at all:
+The committed `src/Integration.Hub.Api/appsettings.json` and `Program.cs`
+already hold working local defaults, so a first run needs no configuration at
+all:
 
 | Setting | Local default | Why it works |
 |---|---|---|
-| `ConnectionStrings:Postgres` | `Host=localhost;Port=5432;Database=payroll;Username=payroll;Password=payroll_dev_pwd` | Matches the Postgres in step 4 |
+| Database | `Host=localhost;Port=5432;Database=payroll;Username=payroll;Password=payroll_dev_pwd` (built into `Program.cs`, used when neither `ConnectionStrings:Postgres` nor `DATABASE_URL` is set) | Matches the Postgres in step 4 |
 | `PlatformAuth:SecretKey` | `change-me-in-production-this-must-be-at-least-32-chars` | Equals the payroll API's default `APP_SECRET_KEY` |
 | `Connectors:SimulateWhenUnconfigured` | `true` | A connection with no secret gets a **simulated** delivery, logged as such, so the outbox works without a vendor sandbox |
 | `Connectors:DispatchIntervalSeconds` | `15` | How often the dispatcher looks for due events |
@@ -160,18 +161,19 @@ ${env:Secrets__xero-tenant-a} = "<token>"
 ```
 
 ```bash
-env 'Secrets__xero-tenant-a=<token>' ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:8082 dotnet run --project src/Integration.Hub.Api
+env 'Secrets__xero-tenant-a=<token>' dotnet run --project src/Integration.Hub.Api
 ```
 
 Easy to get wrong:
 
 - `PlatformAuth:SecretKey` must be **exactly** the payroll API's
   `APP_SECRET_KEY`, and at least 32 characters. Change one, change both.
-- Use `ConnectionStrings__Postgres`, not `DATABASE_URL`. `DATABASE_URL` is only
-  read when no `ConnectionStrings:Postgres` exists, and `appsettings.json`
-  always sets one, so `DATABASE_URL` is silently ignored.
-  `ConnectionStrings__Postgres` itself accepts a `postgresql://` URL, including
-  the `postgresql+asyncpg://` form the payroll API uses.
+- The database is taken from `ConnectionStrings__Postgres` if anything sets it
+  (environment, `appsettings.Development.json`, command line), otherwise from
+  `DATABASE_URL`, otherwise the local default above. Either variable accepts a
+  native connection string or a `postgresql://` URL, including the
+  `postgresql+asyncpg://` form the payroll API uses. Set both and
+  `ConnectionStrings__Postgres` wins — it is what Azure sets.
 - `dotnet run` does not read `.env` files. `.env.example` is only a list of the
   same keys.
 - Turn `Connectors__SimulateWhenUnconfigured` off in production, so a missing
@@ -211,25 +213,18 @@ then `dispatcher.started`.
 ### 5. Run the service
 
 **With `dotnet run`** — listens on http://localhost:8082, the port the platform
-uses for the hub.
+uses for the hub, as `Development`. Both come from the `http` profile in
+`src/Integration.Hub.Api/Properties/launchSettings.json`, so no variables are
+needed (PowerShell or Git Bash):
 
-PowerShell:
-
-```powershell
-$env:ASPNETCORE_ENVIRONMENT = "Development"
-$env:ASPNETCORE_URLS = "http://localhost:8082"
+```bash
 dotnet run --project src/Integration.Hub.Api
 ```
 
-Git Bash:
-
-```bash
-ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:8082 dotnet run --project src/Integration.Hub.Api
-```
-
-Set both variables. The repository has no `launchSettings.json`, so without
-them the hub listens on http://localhost:5000 and runs as `Production`.
-`Ctrl+C` stops it.
+To listen elsewhere, pass `--urls` after `--`, which overrides the profile:
+`dotnet run --project src/Integration.Hub.Api -- --urls http://localhost:9082`.
+The profile is only read by `dotnet run` and IDEs; it is not published, so the
+Docker image and Azure never see it. `Ctrl+C` stops it.
 
 **With Docker** — builds the repository's `Dockerfile`. The container listens on
 8080, published here as 8082. There is no compose file in this repository.
@@ -323,10 +318,10 @@ No database or payroll API needed; expect `Passed!  - Failed: 0, Passed: 100`.
 There is no solution file, so always name the project — a bare `dotnet test`
 fails with MSB1003.
 
-CI's Restore step currently fails with **MSB1008** ("Only one project file may
-be specified"), because it passes both `.csproj` files to one
-`dotnet restore`. To run the CI sequence locally, restore the test project
-alone; it pulls in the API through its project reference:
+CI restores the test project alone — `dotnet restore` accepts one project
+(two fail with **MSB1008**), and the test project pulls in the API through its
+project reference — then builds and tests in Release. To run the CI sequence
+locally:
 
 ```bash
 dotnet restore tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj
@@ -357,8 +352,8 @@ dotnet test tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj --configura
 | Every secured call returns `401 {"detail":"Authentication required"}`, although login worked | The token was not signed with the hub's `PlatformAuth:SecretKey`; it must equal the payroll API's `APP_SECRET_KEY`. Also check the token's age — access tokens expire after 30 minutes (the payroll API's `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`), so log in again — and that you sent `access_token`, not `refresh_token`, which is refused here |
 | Start-up fails with `PlatformAuth:SecretKey must be set and at least 32 characters` | The secret is empty or shorter than 32 characters |
 | Start-up fails with `Npgsql.NpgsqlException: Failed to connect to 127.0.0.1:5432` | Postgres is not running, or not at that host and port. Migrations run before the hub starts listening, so nothing answers on 8082 at all. If Postgres goes away later, `/api/v1/health/ready` returns `503 {"detail":"Database is not reachable"}` while `/api/v1/health` stays `200`, and the dispatcher logs `dispatcher.tick_failed` each interval |
-| A `DATABASE_URL` you set has no effect | Expected — see step 3. Set `ConnectionStrings__Postgres` instead; a `postgresql://` URL is accepted there |
-| `Failed to bind to address http://127.0.0.1:8082: address already in use`, or the hub is on `http://localhost:5000` and `/api/v1/meta` says `production` | Another process holds the port: choose another `ASPNETCORE_URLS`. Port 5000 and `production` mean `ASPNETCORE_URLS` and `ASPNETCORE_ENVIRONMENT` were not set. If a native Postgres already has 5432, publish the container as `-p 5433:5432` and put `Port=5433` in `ConnectionStrings__Postgres` |
+| A `DATABASE_URL` you set has no effect | `ConnectionStrings:Postgres` is also set — in the environment or `appsettings.Development.json` — and takes precedence (step 3). Remove it, or put the URL there instead |
+| `Failed to bind to address http://127.0.0.1:8082: address already in use`, or the hub is on `http://localhost:5000` and `/api/v1/meta` says `production` | Another process holds the port: choose another with `-- --urls` (step 5). Port 5000 and `production` mean the launch profile was not used (`--no-launch-profile`, or the built DLL was started directly); run `dotnet run --project src/Integration.Hub.Api`. If a native Postgres already has 5432, publish the container as `-p 5433:5432` and put `Port=5433` in `ConnectionStrings__Postgres` |
 | Deliveries say `Simulated delivery to …` when you expected a real one, or `bash: Secrets__…: command not found` | No secret resolves for the connection's `credential_reference` — the name after `Secrets__` must match it exactly. In Git Bash set it with `env '…=…'` (step 3). With `Connectors__SimulateWhenUnconfigured=false` the same case fails instead, with `No secret is configured for credential reference '…'` |
 
 Design notes — the outbox, payload redaction, testing against an echo server —
