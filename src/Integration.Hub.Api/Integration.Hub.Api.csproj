@@ -30,6 +30,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Platform helpers and TenantContext's setters are internal: not part of
+         the service's surface, but the tests still need to reach them. -->
+    <InternalsVisibleTo Include="Integration.Hub.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- SQL migrations ship with the app and are applied on boot, mirroring the
          Python service's `alembic upgrade head` container command. -->
     <Content Include="..\..\migrations\*.sql">

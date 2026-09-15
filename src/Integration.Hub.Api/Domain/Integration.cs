@@ -136,6 +136,14 @@ public static class DeliveryPolicy
     public const int MaxAttempts = 6;
 
     /// <summary>
+    /// How long an event may sit in Delivering before it counts as interrupted.
+    /// An attempt finishes within the connector's HTTP timeout (30 seconds by
+    /// default); still Delivering long after that, the dispatch stopped between
+    /// claiming the event and recording the outcome.
+    /// </summary>
+    public static readonly TimeSpan StalledAfter = TimeSpan.FromMinutes(15);
+
+    /// <summary>
     /// Exponential backoff capped at 30 minutes: 1, 2, 4, 8, 16, 30.
     /// Capped because an accounting system that has been down for half an hour
     /// is an incident, not something to keep quietly retrying into next week.

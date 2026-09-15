@@ -86,13 +86,27 @@ public sealed class IntegrationService(
                 "CredentialReference must be a lookup key, not a secret value.");
         }
 
+        if (string.IsNullOrWhiteSpace(request.Vendor))
+        {
+            throw ApiException.BadRequest("Vendor is required.");
+        }
+
+        // Checked, compared and stored in the same form. The duplicate check
+        // compared the untrimmed vendor with trimmed rows, so " xero" missed
+        // its own connection and failed on the unique index instead.
+        var vendor = WithinColumn(request.Vendor.Trim(), "Vendor", 64);
+        var displayName = WithinColumn(
+            string.IsNullOrWhiteSpace(request.DisplayName) ? vendor : request.DisplayName.Trim(),
+            "DisplayName", 128);
+        var baseUrl = WithinColumn(request.BaseUrl.TrimEnd('/'), "BaseUrl", 512);
+
         var duplicate = await db.Connections.AnyAsync(
-            c => c.Kind == kind && c.Vendor == request.Vendor.ToLowerInvariant(), ct);
+            c => c.Kind == kind && c.Vendor == vendor.ToLowerInvariant(), ct);
 
         if (duplicate)
         {
             throw ApiException.Conflict(
-                $"A {kind} connection for vendor '{request.Vendor}' already exists for this tenant.");
+                $"A {kind} connection for vendor '{vendor}' already exists for this tenant.");
         }
 
         var connection = new IntegrationConnection
@@ -100,11 +114,9 @@ public sealed class IntegrationService(
             TenantId = tenant.TenantId,
             Kind = kind,
             Status = ConnectionStatus.Pending,
-            Vendor = request.Vendor.Trim().ToLowerInvariant(),
-            DisplayName = string.IsNullOrWhiteSpace(request.DisplayName)
-                ? request.Vendor.Trim()
-                : request.DisplayName.Trim(),
-            BaseUrl = request.BaseUrl.TrimEnd('/'),
+            Vendor = vendor.ToLowerInvariant(),
+            DisplayName = displayName,
+            BaseUrl = baseUrl,
             CredentialReference = request.CredentialReference.Trim(),
             Settings = request.Settings?.GetRawText() ?? "{}",
             CreatedByUserId = tenant.UserId,
@@ -164,6 +176,12 @@ public sealed class IntegrationService(
                 "DedupeKey is required. It is what prevents the same event being posted twice.");
         }
 
+        // Looked up and stored in the same form. The lookup used the untrimmed
+        // key against trimmed rows, so a padded retry missed its own event and
+        // failed on the unique index instead of being deduplicated.
+        var eventType = WithinColumn(request.EventType.Trim(), "EventType", 64);
+        var dedupeKey = WithinColumn(request.DedupeKey.Trim(), "DedupeKey", 200);
+
         var connection = await LoadConnectionAsync(request.ConnectionId, ct);
 
         if (connection.Status == ConnectionStatus.Disabled)
@@ -172,7 +190,7 @@ public sealed class IntegrationService(
         }
 
         var existing = await db.Events.FirstOrDefaultAsync(
-            e => e.ConnectionId == connection.Id && e.DedupeKey == request.DedupeKey, ct);
+            e => e.ConnectionId == connection.Id && e.DedupeKey == dedupeKey, ct);
 
         if (existing is not null)
         {
@@ -188,12 +206,12 @@ public sealed class IntegrationService(
         {
             TenantId = tenant.TenantId,
             ConnectionId = connection.Id,
-            EventType = request.EventType.Trim(),
+            EventType = eventType,
             Status = EventStatus.Pending,
             Payload = request.Payload.ValueKind == JsonValueKind.Undefined
                 ? "{}"
                 : request.Payload.GetRawText(),
-            DedupeKey = request.DedupeKey.Trim(),
+            DedupeKey = dedupeKey,
             NextAttemptAt = DateTimeOffset.UtcNow,
             CreatedByUserId = tenant.UserId,
         };
@@ -259,7 +277,11 @@ public sealed class IntegrationService(
                 "Event has already been delivered. Enqueue a new event rather than replaying this one.");
         }
 
-        if (evt.Status == EventStatus.Delivering)
+        // A dispatch stopped by a deploy or a crash after claiming the event
+        // leaves it Delivering, and nothing else will ever move it. Past the
+        // stall window it is as abandoned as any other, so it can be replayed.
+        if (evt.Status == EventStatus.Delivering
+            && DateTimeOffset.UtcNow - evt.UpdatedAt < DeliveryPolicy.StalledAfter)
         {
             throw ApiException.Conflict("Event is currently being delivered.");
         }
@@ -285,6 +307,15 @@ public sealed class IntegrationService(
     private async Task<IntegrationEvent> LoadEventAsync(Guid id, CancellationToken ct) =>
         await db.Events.FirstOrDefaultAsync(e => e.Id == id, ct)
         ?? throw ApiException.NotFound($"Event {id} was not found.");
+
+    /// <summary>
+    /// Holds a field to its column size, so an overlong value is the caller's
+    /// 400 rather than a failed insert and a 500.
+    /// </summary>
+    private static string WithinColumn(string value, string field, int maxLength) =>
+        value.Length <= maxLength
+            ? value
+            : throw ApiException.BadRequest($"{field} must be {maxLength} characters or fewer.");
 
     private ConnectionResponse ToResponse(IntegrationConnection c) => new(
         c.Id, c.TenantId, c.Kind.ToString(), c.Status.ToString(), c.Vendor, c.DisplayName,
