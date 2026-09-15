@@ -16,6 +16,8 @@ dotnet run --project src/Integration.Hub.Api      # http://localhost:8082
 
 Same rules as the RTI service: .NET 10 SDK, migrations applied on boot, the
 `APP_SECRET_KEY` must match the Python API or every request is a 401.
+`ConnectionStrings__Postgres`, when set, takes precedence over `DATABASE_URL`
+(it is what Azure sets); with neither, the hub uses `localhost:5432/payroll`.
 
 ## 2. Tests
 
