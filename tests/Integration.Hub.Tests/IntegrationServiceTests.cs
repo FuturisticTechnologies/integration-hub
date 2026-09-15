@@ -85,6 +85,45 @@ public class IntegrationServiceTests
         Assert.Equal(first.Id, retried.Id);
     }
 
+    [Fact]
+    public async Task An_event_left_delivering_by_an_interrupted_dispatch_can_be_replayed()
+    {
+        // The dispatcher claims an event as Delivering before it calls the
+        // vendor. Stopped between the claim and the outcome - a deploy, a
+        // crash - it left the event there, and replay refused anything
+        // Delivering, so nothing could ever move it again.
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+        var evt = await Service().EnqueueAsync(Event(connection.Id, "pay-run-42"), default);
+        await ClaimAsync(evt.Id, at: DateTimeOffset.UtcNow.AddHours(-1));
+
+        var replayed = await Service().ReplayAsync(evt.Id, default);
+
+        Assert.Equal(nameof(EventStatus.Pending), replayed.Status);
+    }
+
+    [Fact]
+    public async Task An_event_still_being_delivered_is_not_replayed()
+    {
+        // Replaying mid-delivery would post the event to the vendor twice.
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+        var evt = await Service().EnqueueAsync(Event(connection.Id, "pay-run-42"), default);
+        await ClaimAsync(evt.Id, at: DateTimeOffset.UtcNow);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => Service().ReplayAsync(evt.Id, default));
+
+        Assert.Equal(409, error.StatusCode);
+    }
+
+    /// <summary>What the dispatcher's claim UPDATE does before it calls the vendor.</summary>
+    private async Task ClaimAsync(Guid eventId, DateTimeOffset at)
+    {
+        await using var db = new IntegrationDbContext(_options, _tenant);
+        var evt = await db.Events.SingleAsync(e => e.Id == eventId);
+        evt.Status = EventStatus.Delivering;
+        evt.UpdatedAt = at;
+        await db.SaveChangesAsync();
+    }
+
     private IntegrationService Service() =>
         new(new IntegrationDbContext(_options, _tenant), new NoConnectors(), new NoSecrets(), _tenant,
             NullLogger<IntegrationService>.Instance);

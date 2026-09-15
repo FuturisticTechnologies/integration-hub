@@ -277,7 +277,11 @@ public sealed class IntegrationService(
                 "Event has already been delivered. Enqueue a new event rather than replaying this one.");
         }
 
-        if (evt.Status == EventStatus.Delivering)
+        // A dispatch stopped by a deploy or a crash after claiming the event
+        // leaves it Delivering, and nothing else will ever move it. Past the
+        // stall window it is as abandoned as any other, so it can be replayed.
+        if (evt.Status == EventStatus.Delivering
+            && DateTimeOffset.UtcNow - evt.UpdatedAt < DeliveryPolicy.StalledAfter)
         {
             throw ApiException.Conflict("Event is currently being delivered.");
         }
