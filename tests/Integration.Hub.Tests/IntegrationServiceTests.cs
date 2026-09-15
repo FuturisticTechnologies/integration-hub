@@ -1,0 +1,118 @@
+using Integration.Hub.Api.Application;
+using Integration.Hub.Api.Domain;
+using Integration.Hub.Api.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Payroll.Platform;
+using Xunit;
+
+namespace Integration.Hub.Tests;
+
+/// <summary>
+/// Connection and event requests through IntegrationService. Each call gets a
+/// fresh context over the same in-memory store, so a test sees what was saved.
+///
+/// The in-memory store enforces neither column sizes nor unique indexes, and
+/// that is the point: anything these requests get past the service here would
+/// have reached Postgres, and come back from it as a 500.
+/// </summary>
+public class IntegrationServiceTests
+{
+    private readonly DbContextOptions<IntegrationDbContext> _options =
+        new DbContextOptionsBuilder<IntegrationDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+
+    private readonly TenantContext _tenant =
+        new() { TenantId = Guid.NewGuid(), UserId = Guid.NewGuid(), IsResolved = true };
+
+    public static TheoryData<CreateConnectionRequest> UnstorableConnections => new()
+    {
+        Xero() with { Vendor = null! },                                         // was a NullReferenceException
+        Xero() with { Vendor = "   " },                                         // was stored as an empty vendor
+        Xero() with { Vendor = new string('v', 65) },                           // vendor is varchar(64)
+        Xero() with { DisplayName = new string('d', 129) },                     // display_name is varchar(128)
+        Xero() with { BaseUrl = "https://api.xero.com/" + new string('p', 500) }, // base_url is varchar(512)
+    };
+
+    [Theory]
+    [MemberData(nameof(UnstorableConnections))]
+    public async Task A_connection_field_the_table_cannot_hold_is_refused(CreateConnectionRequest request)
+    {
+        var error = await Assert.ThrowsAsync<ApiException>(() => Service().CreateConnectionAsync(request, default));
+
+        Assert.Equal(400, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_padded_vendor_is_the_vendor_already_registered()
+    {
+        // Stored trimmed but compared untrimmed, " Xero " missed the existing
+        // connection and went on to hit the unique index.
+        await Service().CreateConnectionAsync(Xero(), default);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() =>
+            Service().CreateConnectionAsync(Xero() with { Vendor = " Xero " }, default));
+
+        Assert.Equal(409, error.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(65, 20)]  // event_type is varchar(64)
+    [InlineData(20, 201)] // dedupe_key is varchar(200)
+    public async Task An_event_field_the_table_cannot_hold_is_refused(int eventTypeLength, int dedupeKeyLength)
+    {
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => Service().EnqueueAsync(new EnqueueEventRequest
+        {
+            ConnectionId = connection.Id,
+            EventType = new string('e', eventTypeLength),
+            DedupeKey = new string('k', dedupeKeyLength),
+        }, default));
+
+        Assert.Equal(400, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_padded_dedupe_key_finds_the_event_it_names()
+    {
+        // The upstream retry dedupe exists for. Stored trimmed but looked up
+        // untrimmed, it missed the original and went on to hit the unique index.
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+
+        var first = await Service().EnqueueAsync(Event(connection.Id, "pay-run-42"), default);
+        var retried = await Service().EnqueueAsync(Event(connection.Id, " pay-run-42 "), default);
+
+        Assert.Equal(first.Id, retried.Id);
+    }
+
+    private IntegrationService Service() =>
+        new(new IntegrationDbContext(_options, _tenant), new NoConnectors(), new NoSecrets(), _tenant,
+            NullLogger<IntegrationService>.Instance);
+
+    private static CreateConnectionRequest Xero() => new()
+    {
+        Kind = "Accounting",
+        Vendor = "Xero",
+        DisplayName = "Xero ledger",
+        BaseUrl = "https://api.xero.com",
+        CredentialReference = "tenant-a/xero",
+    };
+
+    private static EnqueueEventRequest Event(Guid connectionId, string dedupeKey) => new()
+    {
+        ConnectionId = connectionId,
+        EventType = "pay_run.committed",
+        DedupeKey = dedupeKey,
+    };
+
+    private sealed class NoSecrets : ISecretResolver
+    {
+        public string? Resolve(string credentialReference) => null;
+    }
+
+    private sealed class NoConnectors : IConnectorFactory
+    {
+        public IOutboundConnector For(IntegrationConnection connection) =>
+            throw new NotSupportedException("Nothing here delivers or probes.");
+    }
+}
