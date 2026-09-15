@@ -11,7 +11,7 @@ to the hub.
 
 ```bash
 export DATABASE_URL="postgresql://payroll:payroll_dev_pwd@localhost:5432/payroll"
-dotnet run --project src/Integration.Hub.Api      # http://localhost:8082
+dotnet run --project src/Integration.Hub.Api      # http://localhost:8082, Development (launch profile)
 ```
 
 Same rules as the RTI service: .NET 10 SDK, migrations applied on boot, the

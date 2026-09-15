@@ -161,7 +161,7 @@ ${env:Secrets__xero-tenant-a} = "<token>"
 ```
 
 ```bash
-env 'Secrets__xero-tenant-a=<token>' ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:8082 dotnet run --project src/Integration.Hub.Api
+env 'Secrets__xero-tenant-a=<token>' dotnet run --project src/Integration.Hub.Api
 ```
 
 Easy to get wrong:
@@ -213,25 +213,18 @@ then `dispatcher.started`.
 ### 5. Run the service
 
 **With `dotnet run`** — listens on http://localhost:8082, the port the platform
-uses for the hub.
+uses for the hub, as `Development`. Both come from the `http` profile in
+`src/Integration.Hub.Api/Properties/launchSettings.json`, so no variables are
+needed (PowerShell or Git Bash):
 
-PowerShell:
-
-```powershell
-$env:ASPNETCORE_ENVIRONMENT = "Development"
-$env:ASPNETCORE_URLS = "http://localhost:8082"
+```bash
 dotnet run --project src/Integration.Hub.Api
 ```
 
-Git Bash:
-
-```bash
-ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:8082 dotnet run --project src/Integration.Hub.Api
-```
-
-Set both variables. The repository has no `launchSettings.json`, so without
-them the hub listens on http://localhost:5000 and runs as `Production`.
-`Ctrl+C` stops it.
+To listen elsewhere, pass `--urls` after `--`, which overrides the profile:
+`dotnet run --project src/Integration.Hub.Api -- --urls http://localhost:9082`.
+The profile is only read by `dotnet run` and IDEs; it is not published, so the
+Docker image and Azure never see it. `Ctrl+C` stops it.
 
 **With Docker** — builds the repository's `Dockerfile`. The container listens on
 8080, published here as 8082. There is no compose file in this repository.
@@ -360,7 +353,7 @@ dotnet test tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj --configura
 | Start-up fails with `PlatformAuth:SecretKey must be set and at least 32 characters` | The secret is empty or shorter than 32 characters |
 | Start-up fails with `Npgsql.NpgsqlException: Failed to connect to 127.0.0.1:5432` | Postgres is not running, or not at that host and port. Migrations run before the hub starts listening, so nothing answers on 8082 at all. If Postgres goes away later, `/api/v1/health/ready` returns `503 {"detail":"Database is not reachable"}` while `/api/v1/health` stays `200`, and the dispatcher logs `dispatcher.tick_failed` each interval |
 | A `DATABASE_URL` you set has no effect | `ConnectionStrings:Postgres` is also set — in the environment or `appsettings.Development.json` — and takes precedence (step 3). Remove it, or put the URL there instead |
-| `Failed to bind to address http://127.0.0.1:8082: address already in use`, or the hub is on `http://localhost:5000` and `/api/v1/meta` says `production` | Another process holds the port: choose another `ASPNETCORE_URLS`. Port 5000 and `production` mean `ASPNETCORE_URLS` and `ASPNETCORE_ENVIRONMENT` were not set. If a native Postgres already has 5432, publish the container as `-p 5433:5432` and put `Port=5433` in `ConnectionStrings__Postgres` |
+| `Failed to bind to address http://127.0.0.1:8082: address already in use`, or the hub is on `http://localhost:5000` and `/api/v1/meta` says `production` | Another process holds the port: choose another with `-- --urls` (step 5). Port 5000 and `production` mean the launch profile was not used (`--no-launch-profile`, or the built DLL was started directly); run `dotnet run --project src/Integration.Hub.Api`. If a native Postgres already has 5432, publish the container as `-p 5433:5432` and put `Port=5433` in `ConnectionStrings__Postgres` |
 | Deliveries say `Simulated delivery to …` when you expected a real one, or `bash: Secrets__…: command not found` | No secret resolves for the connection's `credential_reference` — the name after `Secrets__` must match it exactly. In Git Bash set it with `env '…=…'` (step 3). With `Connectors__SimulateWhenUnconfigured=false` the same case fails instead, with `No secret is configured for credential reference '…'` |
 
 Design notes — the outbox, payload redaction, testing against an echo server —
