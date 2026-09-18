@@ -202,6 +202,16 @@ public static class PlatformAuthExtensions
 
         services.AddAuthorization(auth =>
         {
+            // Fail closed: a route that names no policy (or only RequireAuthorization()
+            // / nothing at all) is denied rather than admitting any valid token.
+            // Anonymous routes opt out explicitly with AllowAnonymous.
+            var denyUnmapped = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .AddRequirements(new PermissionRequirement(string.Empty))
+                .Build();
+            auth.DefaultPolicy = denyUnmapped;
+            auth.FallbackPolicy = denyUnmapped;
+
             foreach (var policy in policies)
             {
                 auth.AddPolicy(policy, p =>
