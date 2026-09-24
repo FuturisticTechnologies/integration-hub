@@ -50,6 +50,36 @@ public static class SqlMigrator
             await connection.OpenAsync(ct);
         }
 
+        // Serialise concurrent boots (scaled-out replicas): each file applies once.
+        await using (var lockCmd = connection.CreateCommand())
+        {
+            lockCmd.CommandText = "SELECT pg_advisory_lock(hashtext(@name))";
+            lockCmd.Parameters.Add(Param(lockCmd, "@name", $"{schema}.schema_migrations"));
+            await lockCmd.ExecuteNonQueryAsync(ct);
+        }
+
+        try
+        {
+            await ApplyLockedAsync(connection, directory, schema, logger, ct);
+        }
+        finally
+        {
+            await using var unlock = connection.CreateCommand();
+            unlock.CommandText = "SELECT pg_advisory_unlock(hashtext(@name))";
+            unlock.Parameters.Add(Param(unlock, "@name", $"{schema}.schema_migrations"));
+            await unlock.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>Files not yet recorded as applied, in filename order.</summary>
+    public static IReadOnlyList<string> Pending(IEnumerable<string> files, ISet<string> applied) =>
+        files.OrderBy(Path.GetFileName, StringComparer.Ordinal)
+            .Where(f => !applied.Contains(Path.GetFileNameWithoutExtension(f)))
+            .ToList();
+
+    private static async Task ApplyLockedAsync(
+        DbConnection connection, string directory, string schema, ILogger logger, CancellationToken ct)
+    {
         await ExecuteAsync(connection, $"CREATE SCHEMA IF NOT EXISTS {schema}", ct);
         await ExecuteAsync(connection, $"""
             CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
@@ -69,18 +99,9 @@ public static class SqlMigrator
             }
         }
 
-        var files = Directory.GetFiles(directory, "*.sql")
-            .OrderBy(Path.GetFileName, StringComparer.Ordinal)
-            .ToList();
-
-        foreach (var file in files)
+        foreach (var file in Pending(Directory.GetFiles(directory, "*.sql"), applied))
         {
             var version = Path.GetFileNameWithoutExtension(file);
-            if (applied.Contains(version))
-            {
-                continue;
-            }
-
             var sql = await File.ReadAllTextAsync(file, ct);
             await using var tx = await connection.BeginTransactionAsync(ct);
             try
@@ -218,6 +239,12 @@ public sealed class IdempotencyStore(string schema)
         var status = reader.GetInt32(1);
         var body = reader.IsDBNull(2) ? "{}" : reader.GetString(2);
 
+        return Resolve(storedHash, hash, status, body);
+    }
+
+    /// <summary>Same key: same body replays the stored response, a different body is a 409.</summary>
+    public static IdempotentReplay Resolve(string storedHash, string hash, int status, string body)
+    {
         if (!string.Equals(storedHash, hash, StringComparison.Ordinal))
         {
             throw ApiException.Conflict(
