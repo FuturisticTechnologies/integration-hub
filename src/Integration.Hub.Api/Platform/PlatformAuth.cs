@@ -241,8 +241,11 @@ public static class PlatformAuthExtensions
                     .GetRequiredService<IOptions<PlatformAuthOptions>>().Value;
                 var tenant = ctx.RequestServices.GetRequiredService<TenantContext>();
 
-                var raw = ctx.Request.Headers["X-Tenant-ID"].FirstOrDefault()
-                          ?? user.FindFirstValue(PlatformClaims.TenantId);
+                // A blank header counts as absent, so it falls through to the claim.
+                var header = ctx.Request.Headers["X-Tenant-ID"].FirstOrDefault();
+                var raw = string.IsNullOrWhiteSpace(header)
+                    ? user.FindFirstValue(PlatformClaims.TenantId)
+                    : header;
 
                 if (!Guid.TryParse(raw, out var tenantId))
                 {
