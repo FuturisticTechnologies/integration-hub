@@ -375,7 +375,7 @@ src/Integration.Hub.Api/
   Application/    connection + outbox service, background dispatcher
   Endpoints/      minimal-API route definitions
 migrations/       ordered SQL, applied on boot
-tests/            100 unit tests, no database required
+tests/            112 unit tests, no database required
 ```
 
 The test count above is collected cases, not test methods — `[Theory]` rows
@@ -386,6 +386,6 @@ dotnet test tests/Integration.Hub.Tests --list-tests
 ```
 
 Quote that number rather than a remembered one. This figure was documented as
-23, then 72, then 80, and was wrong each time within a sprint of being written — not
+23, then 72, then 100, then 112, and was wrong each time within a sprint of being written — not
 because anyone estimated, but because later tickets added tests and nobody came
 back to the README.
