@@ -44,13 +44,17 @@ being paid.
 ## 4. Delivery lifecycle
 
 ```
-Pending ──attempt──> Delivered
-   │                     ▲
-   │                     │
-   └──> Failed ──retry───┘
-          │
-          └──> Abandoned   (attempt ceiling, or permanent failure)
+Pending ──> Delivering ──> Delivered              (terminal)
+   ▲             ├────────> Failed ──(backoff)──> Delivering
+   │             └────────> Abandoned              (terminal, needs replay)
+   └── replay ────────────────────┘
 ```
+
+`Delivering` is the claim: a conditional `UPDATE` so two dispatcher instances
+cannot deliver the same event. An event stuck there for 15 minutes is treated
+as interrupted and picked up again. A 4xx that is not 401/403/408/429 is a
+permanent failure and goes straight to `Abandoned`; replaying an unchanged
+malformed payload only delays someone noticing.
 
 Backoff is exponential and capped: **1, 2, 4, 8, 16, 30 minutes**, ceiling of 6
 attempts. Capped because a vendor that has been down for half an hour is an
@@ -87,19 +91,72 @@ var safeHeaders = PayloadRedaction.RedactHeaders(request.Headers);
 Over-masking is the intended failure direction. Losing a field a support
 engineer wanted is recoverable; a vendor API key in a seven-year record is not.
 
-## 7. Testing against a fake vendor
+## 7. A full delivery cycle with no vendor account
 
-No real vendor credentials are needed locally. Point a connection at any HTTP
-endpoint that echoes requests:
+With no secret configured, `Connectors:SimulateWhenUnconfigured` (default
+`true`) makes the dispatcher log a simulated delivery and mark it `Delivered`.
+That proves the outbox, not the HTTP path. To exercise the real path, run a
+local echo server and give the connection a secret.
 
-```bash
-docker run -d -p 9090:8080 --name echo kennethreitz/httpbin
-# then create a connection with base_url http://localhost:9090
+**1. Echo server** — accepts a POST on any path, prints what it received and
+replies 200. (httpbin is no use here: it has no `/ledger/journal` or `/ping`
+route, so it answers 404, which is a permanent failure and lands in
+`Abandoned`.) Save as `echo.py` outside the repo and run `python echo.py`:
+
+```python
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        print(self.path, dict(self.headers), body.decode(), sep="
+", end="
+
+")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+
+HTTPServer(("", 9090), H).serve_forever()
 ```
 
+**2. Token.** Get an access token from the payroll API (or mint an HS256 token
+with `PlatformAuth:SecretKey` carrying `tenants:manage`) and export it as
+`$TOKEN`. Requests without one are a 401.
+
+**3. Create a connection** pointing at the echo server:
+
+```bash
+curl -X POST http://localhost:8082/api/v1/integrations/connections   -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: c1" -H "Content-Type: application/json"   -d '{"kind":"Accounting","vendor":"echo","displayName":"Local echo","baseUrl":"http://localhost:9090","credentialReference":"echo"}'
+```
+
+**4. Give it a secret** so deliveries are real. The key is
+`Secrets:<tenant_id>:<credential_reference>`; use the tenant id from the
+connection response, then restart the hub:
+
+```bash
+export Secrets__<tenant_id>__echo="local-dev-secret"
+```
+
+**5. Enqueue an event** (returns 202; `eventType` `ledger.journal` is posted to
+`/ledger/journal`):
+
+```bash
+curl -X POST http://localhost:8082/api/v1/integrations/events   -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: e1" -H "Content-Type: application/json"   -d '{"connectionId":"<id>","eventType":"ledger.journal","dedupeKey":"run-2026-01","payload":{"total":1000,"apiKey":"should-be-masked"}}'
+```
+
+Within `DispatchIntervalSeconds` (15) the echo server prints the request.
+Check that `X-Payroll-Signature` and `X-Payroll-Timestamp` arrived, then
+`GET /events/<id>` should show `Delivered` and `GET /events/<id>/attempts`
+one attempt with `apiKey` masked.
+
+**6. Watch the failure path.** Stop the echo server and enqueue a new event
+with a different `dedupeKey`: the attempt fails, the event goes `Failed` with
+`nextAttemptAt` one minute out, and still counts as in flight. Restart the
+server and it delivers on the next retry. To see `Abandoned`, make the server
+answer 400 (permanent) or let all six attempts fail, then
+`POST /events/<id>/replay` to re-queue it.
+
 Deliveries are HMAC-signed, so verify the signature header arrives rather than
-assuming it does — replay protection is the part most likely to be silently
-wrong, because a broken signature still produces a successful-looking 200 from
+assuming it does: a broken signature still gets a successful-looking 200 from
 an echo server.
 
 ## 8. What is not yet verified
