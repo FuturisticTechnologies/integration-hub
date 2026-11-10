@@ -163,3 +163,5 @@ an echo server.
 
 As with the RTI service: compiler- and unit-test verified only. Not yet run
 against a real database or a real vendor endpoint. Tracked as M6-12.
+
+`scripts/verify-dispatch.sh` enqueues an event and polls until the dispatcher marks it `Delivered` (SNOV-274).
