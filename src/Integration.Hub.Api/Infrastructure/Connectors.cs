@@ -20,7 +20,8 @@ using Microsoft.Extensions.Options;
 
 namespace Integration.Hub.Api.Infrastructure;
 
-public sealed record DeliveryResult(bool Succeeded, int? HttpStatusCode, string Detail, int DurationMs)
+public sealed record DeliveryResult(
+    bool Succeeded, int? HttpStatusCode, string Detail, int DurationMs, TimeSpan? RetryAfter = null)
 {
     /// <summary>
     /// A 4xx that is not auth or rate-limiting means the payload is wrong;
@@ -134,7 +135,8 @@ public sealed class RestOutboundConnector(
                 connection.Id, (int)response.StatusCode);
 
             return new DeliveryResult(false, (int)response.StatusCode,
-                $"Remote returned {(int)response.StatusCode}: {Truncate(responseBody, 500)}", duration);
+                $"Remote returned {(int)response.StatusCode}: {Truncate(responseBody, 500)}", duration,
+                RetryAfterFor(response));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
@@ -153,6 +155,20 @@ public sealed class RestOutboundConnector(
         var material = Encoding.UTF8.GetBytes($"{timestamp}.{body}");
         var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), material);
         return $"sha256={Convert.ToHexString(hash).ToLowerInvariant()}";
+    }
+
+    /// <summary>Vendor's Retry-After hint, honoured only on 429 and 503.</summary>
+    private static TimeSpan? RetryAfterFor(HttpResponseMessage response)
+    {
+        if (response.StatusCode is not (System.Net.HttpStatusCode.TooManyRequests
+            or System.Net.HttpStatusCode.ServiceUnavailable))
+        {
+            return null;
+        }
+
+        var header = response.Headers.RetryAfter;
+        var wait = header?.Delta ?? (header?.Date - DateTimeOffset.UtcNow);
+        return wait is { } w && w > TimeSpan.Zero ? w : null;
     }
 
     private static DeliveryResult Fail(long started, string detail) =>
