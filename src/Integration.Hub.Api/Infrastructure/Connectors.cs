@@ -272,6 +272,21 @@ public sealed class ConnectorOptions
 
     /// <summary>Events claimed per dispatch tick.</summary>
     public int DispatchBatchSize { get; set; } = 25;
+
+    /// <summary>Connections delivered to in parallel. Events of one connection are always sequential.</summary>
+    public int DispatchMaxParallelConnections { get; set; } = 8;
+
+    /// <summary>
+    /// Event types delivered in strict creation order per connection: a later
+    /// event is held back until every earlier one of these types has finished.
+    /// </summary>
+    public string[] OrderedEventTypes { get; set; } = ["pay_run.committed", "pay_run.reversed"];
+
+    /// <summary>Consecutive transient failures before a connection is paused.</summary>
+    public int CircuitBreakerFailureThreshold { get; set; } = 5;
+
+    /// <summary>How long a tripped connection stays paused before a probe delivery.</summary>
+    public int CircuitBreakerCooldownSeconds { get; set; } = 120;
 }
 
 public interface IConnectorFactory
