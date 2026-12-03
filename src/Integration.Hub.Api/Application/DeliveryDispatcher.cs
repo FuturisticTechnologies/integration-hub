@@ -205,6 +205,13 @@ public sealed class DeliveryDispatcher(
         evt.Status = status;
         evt.UpdatedAt = DateTimeOffset.UtcNow;
 
+        // DeliveryAttempt is append-only for seven years: redact before it is written.
+        var detail = SafeDetail(result.Detail);
+        if (evt.LastError is not null)
+        {
+            evt.LastError = detail;
+        }
+
         db.DeliveryAttempts.Add(new DeliveryAttempt
         {
             EventId = evt.Id,
@@ -212,8 +219,18 @@ public sealed class DeliveryDispatcher(
             AttemptNumber = attemptNumber,
             HttpStatusCode = result.HttpStatusCode,
             Succeeded = result.Succeeded,
-            Detail = result.Detail.Length <= 2000 ? result.Detail : result.Detail[..2000],
+            Detail = detail,
             DurationMs = result.DurationMs,
         });
+    }
+
+    /// <summary>Redacts a vendor response or error (JSON-aware), then truncates it.</summary>
+    private static string SafeDetail(string? detail)
+    {
+        var text = detail?.TrimStart() ?? string.Empty;
+        var redacted = text.StartsWith('{') || text.StartsWith('[')
+            ? PayloadRedaction.RedactJson(text)
+            : PayloadRedaction.RedactText(text);
+        return redacted.Length <= 2000 ? redacted : redacted[..2000];
     }
 }
