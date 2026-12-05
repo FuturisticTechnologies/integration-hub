@@ -26,6 +26,12 @@ Permissions map onto codes the platform already issues:
 Managing an integration is an administrative act, hence `tenants:manage` rather
 than `payroll:run`.
 
+Each policy accepts a configurable list of codes (`PlatformAuth:Policies`), so
+dedicated `integrations:*` codes can be added to `SYSTEM_PERMISSIONS` later and
+listed alongside the existing ones with no downtime. A route without an explicit
+policy fails closed (denied for every caller); anonymous routes must opt out
+with `AllowAnonymous`.
+
 ## API
 
 | Method | Path | Policy |
@@ -53,7 +59,7 @@ its own principal rather than a shared pool connection — the constraint raised
 when row-level security was chosen during mobilisation.
 
 `ISecretResolver` is the seam: the shipped `ConfigurationSecretResolver` reads
-`Secrets:<reference>` from configuration (so `Secrets__xero-tenant-a` as an
+`Secrets:<tenant_id>:<reference>` from configuration (so `Secrets__<tenant_id>__xero` as an
 environment variable works). Swap it for a vault-backed implementation in
 staging and production.
 
@@ -144,7 +150,7 @@ all:
 | `PlatformAuth:SecretKey` | `change-me-in-production-this-must-be-at-least-32-chars` | Equals the payroll API's default `APP_SECRET_KEY` |
 | `Connectors:SimulateWhenUnconfigured` | `true` | A connection with no secret gets a **simulated** delivery, logged as such, so the outbox works without a vendor sandbox |
 | `Connectors:DispatchIntervalSeconds` | `15` | How often the dispatcher looks for due events |
-| `Secrets:<credential_reference>` | none | The secret for a connection, looked up by its `credential_reference`. Once one is set, that connection's deliveries are real: a Bearer-authenticated, HMAC-signed `POST` to its `base_url` |
+| `Secrets:<tenant_id>:<credential_reference>` | none | The secret for a connection, looked up for the owning tenant by its `credential_reference`. Once one is set, that connection's deliveries are real: a Bearer-authenticated, HMAC-signed `POST` to its `base_url` |
 
 Override any of them with environment variables, using a double underscore for
 nesting (`ConnectionStrings__Postgres`, `PlatformAuth__SecretKey`,
@@ -369,7 +375,7 @@ src/Integration.Hub.Api/
   Application/    connection + outbox service, background dispatcher
   Endpoints/      minimal-API route definitions
 migrations/       ordered SQL, applied on boot
-tests/            100 unit tests, no database required
+tests/            112 unit tests, no database required
 ```
 
 The test count above is collected cases, not test methods — `[Theory]` rows
@@ -380,6 +386,6 @@ dotnet test tests/Integration.Hub.Tests --list-tests
 ```
 
 Quote that number rather than a remembered one. This figure was documented as
-23, then 72, then 80, and was wrong each time within a sprint of being written — not
+23, then 72, then 100, then 112, and was wrong each time within a sprint of being written — not
 because anyone estimated, but because later tickets added tests and nobody came
 back to the README.

@@ -58,6 +58,25 @@ public class PlatformPolicyTests
         Assert.Contains(IntegrationEndpoints.ReadPolicy, error.Message);
     }
 
+    [Fact]
+    public async Task A_route_without_an_explicit_policy_fails_closed()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddJsonFile(AppSettingsPath(), optional: false)
+            .Build();
+        var services = new ServiceCollection().AddLogging();
+        services.AddPlatformAuth(configuration, [IntegrationEndpoints.ReadPolicy]);
+        var provider = services.BuildServiceProvider().GetRequiredService<IAuthorizationPolicyProvider>();
+
+        var fallback = await provider.GetFallbackPolicyAsync();
+        var defaults = await provider.GetDefaultPolicyAsync();
+
+        Assert.NotNull(fallback);
+        Assert.Contains(fallback!.Requirements, r => r is PermissionRequirement { PolicyName: "" });
+        Assert.Contains(defaults.Requirements, r => r is PermissionRequirement { PolicyName: "" });
+        Assert.False(await Authorises(string.Empty, "payroll:read"));
+    }
+
     private static async Task<bool> Authorises(string policy, string permission)
     {
         var handler = new PermissionHandler(Options.Create(LoadOptions()));

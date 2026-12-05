@@ -146,7 +146,7 @@ public class IntegrationServiceTests
 
     private sealed class NoSecrets : ISecretResolver
     {
-        public string? Resolve(string credentialReference) => null;
+        public string? Resolve(Guid tenantId, string credentialReference) => null;
     }
 
     private sealed class NoConnectors : IConnectorFactory

@@ -42,25 +42,28 @@ public interface IOutboundConnector
 
 public interface ISecretResolver
 {
-    /// <summary>Returns null when the reference has no secret configured.</summary>
-    string? Resolve(string credentialReference);
+    /// <summary>
+    /// Returns null when the tenant has no secret for the reference. Lookups are
+    /// scoped to the tenant, so one tenant cannot name another's credential.
+    /// </summary>
+    string? Resolve(Guid tenantId, string credentialReference);
 }
 
 /// <summary>
 /// Development-grade resolver: reads Secrets:{reference} from configuration,
-/// which includes environment variables. Swap for a vault-backed implementation
+/// which includes environment variables. Keys are Secrets:{tenantId}:{reference}. Swap for a vault-backed implementation
 /// in staging and production - the interface is the seam for exactly that.
 /// </summary>
 public sealed class ConfigurationSecretResolver(IConfiguration configuration) : ISecretResolver
 {
-    public string? Resolve(string credentialReference)
+    public string? Resolve(Guid tenantId, string credentialReference)
     {
         if (string.IsNullOrWhiteSpace(credentialReference))
         {
             return null;
         }
 
-        var value = configuration[$"Secrets:{credentialReference}"];
+        var value = configuration[$"Secrets:{tenantId}:{credentialReference}"];
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 }
@@ -91,7 +94,7 @@ public sealed class RestOutboundConnector(
         CancellationToken ct)
     {
         var started = Stopwatch.GetTimestamp();
-        var secret = secrets.Resolve(connection.CredentialReference);
+        var secret = secrets.Resolve(connection.TenantId, connection.CredentialReference);
 
         if (secret is null)
         {
@@ -217,7 +220,7 @@ public sealed class ConnectorFactory(
 {
     public IOutboundConnector For(IntegrationConnection connection)
     {
-        var hasSecret = secrets.Resolve(connection.CredentialReference) is not null;
+        var hasSecret = secrets.Resolve(connection.TenantId, connection.CredentialReference) is not null;
 
         if (hasSecret)
         {
