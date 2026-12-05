@@ -26,6 +26,12 @@ Permissions map onto codes the platform already issues:
 Managing an integration is an administrative act, hence `tenants:manage` rather
 than `payroll:run`.
 
+Each policy accepts a configurable list of codes (`PlatformAuth:Policies`), so
+dedicated `integrations:*` codes can be added to `SYSTEM_PERMISSIONS` later and
+listed alongside the existing ones with no downtime. A route without an explicit
+policy fails closed (denied for every caller); anonymous routes must opt out
+with `AllowAnonymous`.
+
 ## API
 
 | Method | Path | Policy |
