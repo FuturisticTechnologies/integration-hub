@@ -89,9 +89,9 @@ public sealed class RestOutboundConnector(
         await SendAsync(connection, "/ping", """{"probe":"connection-test"}""",
             $"probe-{connection.Id}", ct);
 
-    private async Task<DeliveryResult> SendAsync(
+    internal async Task<DeliveryResult> SendAsync(
         IntegrationConnection connection, string path, string body, string idempotencyKey,
-        CancellationToken ct)
+        CancellationToken ct, bool includeReceipt = false)
     {
         var started = Stopwatch.GetTimestamp();
         var secret = secrets.Resolve(connection.TenantId, connection.CredentialReference);
@@ -123,7 +123,11 @@ public sealed class RestOutboundConnector(
 
             if (response.IsSuccessStatusCode)
             {
-                return new DeliveryResult(true, (int)response.StatusCode, "Delivered.", duration);
+                // Pension providers answer with a receipt; keep it as delivery evidence.
+                var detail = includeReceipt && responseBody.Length > 0
+                    ? $"Delivered. Provider receipt: {Truncate(responseBody, 500)}"
+                    : "Delivered.";
+                return new DeliveryResult(true, (int)response.StatusCode, detail, duration);
             }
 
             logger.LogWarning("connector.rejected {ConnectionId} {StatusCode}",
@@ -159,6 +163,53 @@ public sealed class RestOutboundConnector(
 
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max] + "...";
+}
+
+// --- Pension provider adapter ----------------------------------------------
+
+/// <summary>What a pension provider's API expects for one contribution schedule.</summary>
+public sealed record PensionProviderRequest(string Path, string Body);
+
+/// <summary>
+/// The common interface every pension provider sits behind. A provider whose API
+/// differs from the generic shape adds an adapter keyed by its Vendor.
+/// </summary>
+public interface IPensionProviderAdapter
+{
+    /// <summary>Vendor key this adapter serves; null for the generic fallback.</summary>
+    string? Vendor { get; }
+
+    PensionProviderRequest Build(IntegrationEvent evt);
+}
+
+public sealed class GenericPensionProviderAdapter : IPensionProviderAdapter
+{
+    public string? Vendor => null;
+
+    public PensionProviderRequest Build(IntegrationEvent evt) =>
+        new("/contributions/schedules", evt.Payload);
+}
+
+/// <summary>
+/// Delivers contribution schedules through the adapter for the connection's
+/// vendor. Reuses the REST connector, so signing, secrets and the outbox's
+/// attempt trail apply unchanged.
+/// </summary>
+public sealed class PensionOutboundConnector(
+    RestOutboundConnector rest, IEnumerable<IPensionProviderAdapter> adapters) : IOutboundConnector
+{
+    public Task<DeliveryResult> DeliverAsync(
+        IntegrationConnection connection, IntegrationEvent evt, CancellationToken ct)
+    {
+        var adapter = adapters.FirstOrDefault(a => string.Equals(a.Vendor, connection.Vendor,
+                          StringComparison.OrdinalIgnoreCase))
+                      ?? adapters.First(a => a.Vendor is null);
+        var request = adapter.Build(evt);
+        return rest.SendAsync(connection, request.Path, request.Body, evt.DedupeKey, ct, includeReceipt: true);
+    }
+
+    public Task<DeliveryResult> TestAsync(IntegrationConnection connection, CancellationToken ct) =>
+        rest.TestAsync(connection, ct);
 }
 
 // --- Simulated connector ---------------------------------------------------
@@ -214,6 +265,7 @@ public interface IConnectorFactory
 
 public sealed class ConnectorFactory(
     RestOutboundConnector rest,
+    PensionOutboundConnector pension,
     SimulatedOutboundConnector simulated,
     ISecretResolver secrets,
     IOptions<ConnectorOptions> options) : IConnectorFactory
@@ -222,9 +274,11 @@ public sealed class ConnectorFactory(
     {
         var hasSecret = secrets.Resolve(connection.TenantId, connection.CredentialReference) is not null;
 
+        var real = connection.Kind == ConnectionKind.Pension ? pension : (IOutboundConnector)rest;
+
         if (hasSecret)
         {
-            return rest;
+            return real;
         }
 
         return options.Value.SimulateWhenUnconfigured
@@ -232,6 +286,6 @@ public sealed class ConnectorFactory(
             // No secret and simulation disabled: return the real connector so the
             // attempt fails with a clear "no secret configured" message rather
             // than reporting a success that did not happen.
-            : rest;
+            : real;
     }
 }
