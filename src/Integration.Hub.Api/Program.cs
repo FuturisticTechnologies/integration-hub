@@ -43,6 +43,8 @@ builder.Services.AddHttpClient<RestOutboundConnector>(client =>
 {
     client.Timeout = TimeSpan.FromSeconds(connectorOptions.TimeoutSeconds);
 });
+builder.Services.AddSingleton<IPensionProviderAdapter, GenericPensionProviderAdapter>();
+builder.Services.AddTransient<PensionOutboundConnector>();
 builder.Services.AddSingleton<IConnectorFactory, ConnectorFactory>();
 
 // --- Application services --------------------------------------------------

@@ -15,6 +15,9 @@ public enum ConnectionKind
 
     /// <summary>Outbound: payroll journals and liabilities.</summary>
     Accounting = 2,
+
+    /// <summary>Outbound: pension contribution schedules to a scheme provider.</summary>
+    Pension = 3,
 }
 
 public enum ConnectionStatus
