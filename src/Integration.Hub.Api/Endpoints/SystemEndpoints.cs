@@ -2,6 +2,7 @@
 // Liveness, readiness and meta - same contract as the Python service and the
 // RTI service, so one probe configuration works across the whole platform.
 // ---------------------------------------------------------------------------
+using Integration.Hub.Api.Application;
 using Integration.Hub.Api.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -42,7 +43,7 @@ public static class SystemEndpoints
         .WithName("Readiness")
         .WithSummary("Readiness probe. Returns 503 when the database is unreachable.");
 
-        group.MapGet("/meta", (IHostEnvironment env, IOptions<ConnectorOptions> connectors) => Results.Ok(new
+        group.MapGet("/meta", (IHostEnvironment env, IOptions<ConnectorOptions> connectors, ConnectionCircuitBreaker breaker) => Results.Ok(new
         {
             service = ServiceInfo.Name,
             version = ServiceInfo.Version,
@@ -52,6 +53,10 @@ public static class SystemEndpoints
             {
                 intervalSeconds = connectors.Value.DispatchIntervalSeconds,
                 batchSize = connectors.Value.DispatchBatchSize,
+                maxParallelConnections = connectors.Value.DispatchMaxParallelConnections,
+                // Connections the circuit breaker has paused right now.
+                pausedConnectionCount = breaker.Paused(DateTimeOffset.UtcNow).Count,
+                pausedConnections = breaker.Paused(DateTimeOffset.UtcNow),
                 maxAttempts = Domain.DeliveryPolicy.MaxAttempts,
                 // Visible so an operator can tell whether deliveries are real.
                 simulateWhenUnconfigured = connectors.Value.SimulateWhenUnconfigured,

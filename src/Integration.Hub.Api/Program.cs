@@ -25,6 +25,13 @@ var connectorOptions =
     builder.Configuration.GetSection(ConnectorOptions.SectionName).Get<ConnectorOptions>()
     ?? new ConnectorOptions();
 
+// Fail closed: production must never report a simulated delivery as a success.
+if (builder.Environment.IsProduction() && connectorOptions.SimulateWhenUnconfigured)
+{
+    throw new InvalidOperationException(
+        "Connectors:SimulateWhenUnconfigured must be false in Production.");
+}
+
 // --- Persistence -----------------------------------------------------------
 var connectionString = PostgresConnectionString.Resolve(builder.Configuration);
 builder.Services.AddDbContext<IntegrationDbContext>(options => options
@@ -37,17 +44,28 @@ builder.Services.AddPlatformAuth(
     [IntegrationEndpoints.ReadPolicy, IntegrationEndpoints.ManagePolicy]);
 
 // --- Connectors ------------------------------------------------------------
-builder.Services.AddSingleton<ISecretResolver, ConfigurationSecretResolver>();
+if (builder.Environment.IsDevelopment())
+{
+    builder.Services.AddSingleton<ISecretResolver, ConfigurationSecretResolver>();
+}
+else
+{
+    builder.Services.Configure<VaultOptions>(builder.Configuration.GetSection(VaultOptions.SectionName));
+    builder.Services.AddSingleton<ISecretResolver, VaultSecretResolver>();
+}
 builder.Services.AddSingleton<SimulatedOutboundConnector>();
 builder.Services.AddHttpClient<RestOutboundConnector>(client =>
 {
     client.Timeout = TimeSpan.FromSeconds(connectorOptions.TimeoutSeconds);
 });
+builder.Services.AddSingleton<IPensionProviderAdapter, GenericPensionProviderAdapter>();
+builder.Services.AddTransient<PensionOutboundConnector>();
 builder.Services.AddSingleton<IConnectorFactory, ConnectorFactory>();
 
 // --- Application services --------------------------------------------------
 builder.Services.AddSingleton(new IdempotencyStore(IntegrationDbContext.Schema));
 builder.Services.AddScoped<IntegrationService>();
+builder.Services.AddSingleton<ConnectionCircuitBreaker>();
 builder.Services.AddHostedService<DeliveryDispatcher>();
 
 // --- API -------------------------------------------------------------------

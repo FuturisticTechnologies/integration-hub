@@ -14,16 +14,53 @@ export DATABASE_URL="postgresql://payroll:payroll_dev_pwd@localhost:5432/payroll
 dotnet run --project src/Integration.Hub.Api      # http://localhost:8082, Development (launch profile)
 ```
 
-Same rules as the RTI service: .NET 10 SDK, migrations applied on boot, the
-`APP_SECRET_KEY` must match the Python API or every request is a 401.
-`ConnectionStrings__Postgres`, when set, takes precedence over `DATABASE_URL`
-(it is what Azure sets); with neither, the hub uses `localhost:5432/payroll`.
+Same rules as the RTI service (details in that repository's
+`docs/local-development.md`):
+
+- **.NET 10 SDK** (`dotnet --version` must report 10.x). The projects target
+  `net10.0`; a `net8.0` build compiles but fails at startup with a
+  missing-framework error.
+- **Postgres must be running** — migrations are applied on boot. `DATABASE_URL`
+  accepts the SQLAlchemy-style URL the Python API uses (including `+asyncpg`).
+  `ConnectionStrings__Postgres`, when set, takes precedence (it is what Azure
+  sets); with neither, the hub uses `localhost:5432/payroll`.
+- **Shared secret.** Set `PlatformAuth__SecretKey` to the same value as the
+  Python API's `APP_SECRET_KEY` (at least 32 characters), or every request is a
+  401 that does not say why:
+
+```bash
+export PlatformAuth__SecretKey="$APP_SECRET_KEY"
+```
+
+### Getting a token — there is no second login
+
+The hub has no login endpoint. Use the token the Python API issues:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8000/api/v1/auth/login   -H 'Content-Type: application/json'   -d '{"email":"admin@payrollfuturistic.co.uk","password":"Admin12345!"}'   | python -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+
+curl http://localhost:8082/api/v1/meta -H "Authorization: Bearer $TOKEN"
+```
+
+Access tokens expire after 30 minutes; log in again on a 401.
+
+### Port map
+
+| Service | Port |
+|---|---|
+| Payroll API (Python) | 8000 |
+| HMRC RTI service | 8081 |
+| Integration hub | 8082 |
+| Frontend | 4200 |
 
 ## 2. Tests
 
 ```bash
 dotnet test tests/Integration.Hub.Tests/Integration.Hub.Tests.csproj
 ```
+
+There is no solution file, so `dotnet test` with no argument fails with
+MSB1003. Always give the project path.
 
 No database needed. The delivery policy, metrics and payload redaction are all
 pure functions, deliberately — the dispatcher is the hardest thing here to
@@ -163,3 +200,5 @@ an echo server.
 
 As with the RTI service: compiler- and unit-test verified only. Not yet run
 against a real database or a real vendor endpoint. Tracked as M6-12.
+
+`scripts/verify-dispatch.sh` enqueues an event and polls until the dispatcher marks it `Delivered` (SNOV-414).
