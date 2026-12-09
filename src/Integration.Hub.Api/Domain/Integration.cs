@@ -164,5 +164,24 @@ public static class DeliveryPolicy
         return TimeSpan.FromMinutes(Math.Min(minutes, 30));
     }
 
+    public static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(30);
+
+    /// <summary>
+    /// Delay before the next attempt: the schedule with +/-20% jitter, raised to
+    /// the vendor's Retry-After hint if that is longer, and never above the cap.
+    /// <paramref name="jitter"/> is a value in [0,1); it is injectable for tests.
+    /// </summary>
+    public static TimeSpan NextDelay(int attempt, TimeSpan? retryAfter = null, double? jitter = null)
+    {
+        var factor = 0.8 + 0.4 * (jitter ?? Random.Shared.NextDouble());
+        var delay = BackoffFor(attempt) * factor;
+        if (retryAfter is { } hint && hint > delay)
+        {
+            delay = hint;
+        }
+
+        return delay > MaxBackoff ? MaxBackoff : delay;
+    }
+
     public static bool ShouldRetry(int attempts) => attempts < MaxAttempts;
 }

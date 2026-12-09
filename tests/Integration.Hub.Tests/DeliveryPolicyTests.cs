@@ -84,6 +84,30 @@ public class DeliveryPolicyTests
     }
 }
 
+public class DeliveryPolicyRetryAfterTests
+{
+    [Theory]
+    [InlineData(0.0, 0.8)]
+    [InlineData(0.5, 1.0)]
+    [InlineData(0.999, 1.2)]
+    public void Jitters_the_schedule_by_twenty_percent(double jitter, double factor) =>
+        Assert.Equal(4 * factor, DeliveryPolicy.NextDelay(3, null, jitter).TotalMinutes, 2);
+
+    [Fact]
+    public void Honours_a_longer_vendor_retry_after()
+    {
+        var delay = DeliveryPolicy.NextDelay(1, TimeSpan.FromSeconds(600), 0.0);
+        Assert.True(delay >= TimeSpan.FromMinutes(10));
+    }
+
+    [Fact]
+    public void Caps_the_delay_even_with_jitter_or_a_huge_hint()
+    {
+        Assert.Equal(DeliveryPolicy.MaxBackoff, DeliveryPolicy.NextDelay(6, null, 0.999));
+        Assert.Equal(DeliveryPolicy.MaxBackoff, DeliveryPolicy.NextDelay(1, TimeSpan.FromHours(5), 0.5));
+    }
+}
+
 public class DeliveryResultTests
 {
     [Theory]

@@ -181,7 +181,8 @@ public sealed class DeliveryDispatcher(
         else if (DeliveryPolicy.ShouldRetry(evt.Attempts))
         {
             evt.LastError = result.Detail;
-            evt.NextAttemptAt = DateTimeOffset.UtcNow.Add(DeliveryPolicy.BackoffFor(evt.Attempts));
+            evt.NextAttemptAt = DateTimeOffset.UtcNow.Add(
+                DeliveryPolicy.NextDelay(evt.Attempts, result.RetryAfter));
             Finalise(db, evt, EventStatus.Failed, evt.Attempts, result);
         }
         else
