@@ -21,6 +21,7 @@ namespace Integration.Hub.Api.Application;
 public sealed class DeliveryDispatcher(
     IServiceProvider services,
     IOptions<ConnectorOptions> options,
+    ConnectionCircuitBreaker breaker,
     ILogger<DeliveryDispatcher> logger) : BackgroundService
 {
     private readonly ConnectorOptions _options = options.Value;
@@ -79,45 +80,99 @@ public sealed class DeliveryDispatcher(
         logger.LogInformation("dispatcher.stopped");
     }
 
+    private sealed record DueEvent(Guid Id, Guid ConnectionId, string EventType, DateTimeOffset CreatedAt);
+
     internal async Task<int> DispatchDueAsync(CancellationToken ct)
     {
+        List<DueEvent> due;
+        await using (var scope = services.CreateAsyncScope())
+        {
+            var db = await OpenSessionAsync(scope, ct);
+            var now = DateTimeOffset.UtcNow;
+
+            due = await db.Events.AsNoTracking()
+                .Where(e => (e.Status == EventStatus.Pending || e.Status == EventStatus.Failed)
+                            && (e.NextAttemptAt == null || e.NextAttemptAt <= now))
+                .OrderBy(e => e.CreatedAt)
+                .Take(Math.Max(1, _options.DispatchBatchSize))
+                .Select(e => new DueEvent(e.Id, e.ConnectionId, e.EventType, e.CreatedAt))
+                .ToListAsync(ct);
+        }
+
+        // One worker per connection: events within a connection run one at a time
+        // in creation order, connections run in parallel up to a bound. A slow
+        // vendor therefore only holds its own slot, and the breaker stops it
+        // holding that slot for long.
+        var processed = 0;
+        await Parallel.ForEachAsync(
+            due.GroupBy(e => e.ConnectionId),
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Max(1, _options.DispatchMaxParallelConnections),
+                CancellationToken = ct,
+            },
+            async (group, token) =>
+            {
+                var count = await DispatchConnectionAsync(group.Key, group.ToList(), token);
+                Interlocked.Add(ref processed, count);
+            });
+
+        return processed;
+    }
+
+    private async Task<int> DispatchConnectionAsync(
+        Guid connectionId, List<DueEvent> events, CancellationToken ct)
+    {
         await using var scope = services.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<IntegrationDbContext>();
+        var db = await OpenSessionAsync(scope, ct);
         var connectors = scope.ServiceProvider.GetRequiredService<IConnectorFactory>();
-
-        // Background work spans tenants: superuser session, filters suppressed.
-        await TenantSession.ApplyAsync(db, Guid.Empty, isSuperuser: true, ct);
-        db.SuppressTenantFilter = true;
-
-        var now = DateTimeOffset.UtcNow;
-
-        var due = await db.Events.AsNoTracking()
-            .Where(e => (e.Status == EventStatus.Pending || e.Status == EventStatus.Failed)
-                        && (e.NextAttemptAt == null || e.NextAttemptAt <= now))
-            .OrderBy(e => e.NextAttemptAt)
-            .Take(Math.Max(1, _options.DispatchBatchSize))
-            .Select(e => e.Id)
-            .ToListAsync(ct);
+        var ordered = new HashSet<string>(_options.OrderedEventTypes, StringComparer.OrdinalIgnoreCase);
 
         var processed = 0;
 
-        foreach (var eventId in due)
+        foreach (var evt in events)
         {
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || breaker.IsOpen(connectionId, DateTimeOffset.UtcNow))
             {
                 break;
             }
 
-            if (!await TryClaimAsync(db, eventId, ct))
+            // FIFO: hold back while any earlier event of an ordered type is still
+            // unfinished (including one waiting out its backoff). Abandoned is
+            // terminal and does not block, or one dead event would stall the queue.
+            if (ordered.Contains(evt.EventType)
+                && await db.Events.AsNoTracking().AnyAsync(e =>
+                    e.ConnectionId == connectionId
+                    && e.Id != evt.Id
+                    && e.CreatedAt < evt.CreatedAt
+                    && ordered.Contains(e.EventType)
+                    && (e.Status == EventStatus.Pending
+                        || e.Status == EventStatus.Failed
+                        || e.Status == EventStatus.Delivering), ct))
+            {
+                continue;
+            }
+
+            if (!await TryClaimAsync(db, evt.Id, ct))
             {
                 continue; // another instance got there first
             }
 
-            await DeliverClaimedAsync(db, connectors, eventId, ct);
+            await DeliverClaimedAsync(db, connectors, evt.Id, ct);
             processed++;
         }
 
         return processed;
+    }
+
+    private static async Task<IntegrationDbContext> OpenSessionAsync(AsyncServiceScope scope, CancellationToken ct)
+    {
+        var db = scope.ServiceProvider.GetRequiredService<IntegrationDbContext>();
+
+        // Background work spans tenants: superuser session, filters suppressed.
+        await TenantSession.ApplyAsync(db, Guid.Empty, isSuperuser: true, ct);
+        db.SuppressTenantFilter = true;
+        return db;
     }
 
     /// <summary>
@@ -162,6 +217,7 @@ public sealed class DeliveryDispatcher(
 
         evt.Attempts += 1;
         var result = await connectors.For(connection).DeliverAsync(connection, evt, ct);
+        RecordOutcome(connection, result);
 
         if (result.Succeeded)
         {
@@ -196,6 +252,36 @@ public sealed class DeliveryDispatcher(
 
         logger.LogInformation("dispatcher.delivered {EventId} {Status} {Attempts} {DurationMs}",
             evt.Id, evt.Status, evt.Attempts, result.DurationMs);
+    }
+
+    /// <summary>
+    /// Feeds the circuit breaker. Permanent (4xx) results are payload problems,
+    /// not vendor health, so they neither trip nor reset it.
+    /// </summary>
+    private void RecordOutcome(IntegrationConnection connection, DeliveryResult result)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        if (result.Succeeded)
+        {
+            breaker.RecordSuccess(connection.Id);
+            if (connection.Status == ConnectionStatus.Unreachable)
+            {
+                connection.Status = ConnectionStatus.Active;
+                connection.LastCheckError = null;
+                connection.UpdatedAt = now;
+                logger.LogInformation("dispatcher.connection_resumed {ConnectionId}", connection.Id);
+            }
+        }
+        else if (!result.IsPermanent && breaker.RecordFailure(connection.Id, now))
+        {
+            connection.Status = ConnectionStatus.Unreachable;
+            connection.LastCheckedAt = now;
+            connection.LastCheckError = SafeDetail(result.Detail);
+            connection.UpdatedAt = now;
+            logger.LogWarning("dispatcher.connection_paused {ConnectionId} {Vendor}",
+                connection.Id, connection.Vendor);
+        }
     }
 
     /// <summary>Sets the terminal state and appends the delivery attempt together.</summary>

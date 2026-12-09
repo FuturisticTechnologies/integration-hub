@@ -65,6 +65,7 @@ builder.Services.AddSingleton<IConnectorFactory, ConnectorFactory>();
 // --- Application services --------------------------------------------------
 builder.Services.AddSingleton(new IdempotencyStore(IntegrationDbContext.Schema));
 builder.Services.AddScoped<IntegrationService>();
+builder.Services.AddSingleton<ConnectionCircuitBreaker>();
 builder.Services.AddHostedService<DeliveryDispatcher>();
 
 // --- API -------------------------------------------------------------------
