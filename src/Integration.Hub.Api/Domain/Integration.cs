@@ -134,6 +134,26 @@ public sealed class DeliveryAttempt
     public DateTimeOffset OccurredAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
+/// <summary>
+/// Append-only record of who changed a connection and what changed. Insert and
+/// read only. Never holds a secret: credential references are lookup keys.
+/// </summary>
+public sealed class ConnectionAuditEntry
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid ConnectionId { get; set; }
+
+    /// <summary>"updated", "disabled" or "enabled".</summary>
+    public string Action { get; set; } = string.Empty;
+
+    /// <summary>JSON object of field name to { from, to }, plus any detail.</summary>
+    public string Changes { get; set; } = "{}";
+
+    public Guid ChangedByUserId { get; set; }
+    public DateTimeOffset OccurredAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
 public static class DeliveryPolicy
 {
     public const int MaxAttempts = 6;

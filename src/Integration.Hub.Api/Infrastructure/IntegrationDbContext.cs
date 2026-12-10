@@ -20,6 +20,8 @@ public sealed class IntegrationDbContext(
     public DbSet<IntegrationEvent> Events => Set<IntegrationEvent>();
     public DbSet<DeliveryAttempt> DeliveryAttempts => Set<DeliveryAttempt>();
 
+    public DbSet<ConnectionAuditEntry> ConnectionAudit => Set<ConnectionAuditEntry>();
+
     /// <summary>
     /// Set by the background dispatcher, which works across all tenants and so
     /// cannot use the per-request tenant filter.
@@ -91,6 +93,25 @@ public sealed class IntegrationDbContext(
                 .WithMany()
                 .HasForeignKey(x => x.EventId)
                 .OnDelete(DeleteBehavior.Cascade);
+
+            e.HasQueryFilter(x => SuppressTenantFilter || x.TenantId == tenant.TenantId);
+        });
+
+        b.Entity<ConnectionAuditEntry>(e =>
+        {
+            e.ToTable("connection_audit");
+            e.HasKey(x => x.Id);
+
+            e.Property(x => x.TenantId).IsRequired();
+            e.Property(x => x.Action).HasMaxLength(16).IsRequired();
+            e.Property(x => x.Changes).HasColumnType("jsonb").IsRequired();
+
+            e.HasIndex(x => new { x.ConnectionId, x.OccurredAt });
+
+            e.HasOne<IntegrationConnection>()
+                .WithMany()
+                .HasForeignKey(x => x.ConnectionId)
+                .OnDelete(DeleteBehavior.Restrict);
 
             e.HasQueryFilter(x => SuppressTenantFilter || x.TenantId == tenant.TenantId);
         });
