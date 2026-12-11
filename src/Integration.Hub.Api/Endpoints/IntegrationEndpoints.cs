@@ -58,6 +58,49 @@ public static class IntegrationEndpoints
             .RequireAuthorization(ReadPolicy)
             .WithName("GetConnection");
 
+        group.MapMethods("/connections/{id:guid}", ["PATCH"], async (
+                Guid id,
+                UpdateConnectionRequest request,
+                HttpContext http,
+                IntegrationService service,
+                IntegrationDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+                await Idempotent(http, db, idempotency, tenant, request, ct,
+                    () => service.UpdateConnectionAsync(id, request, ct)))
+            .RequireAuthorization(ManagePolicy)
+            .WithName("UpdateConnection")
+            .WithSummary("Change display name, base URL, credential reference or settings.");
+
+        group.MapPost("/connections/{id:guid}/disable", async (
+                Guid id,
+                HttpContext http,
+                IntegrationService service,
+                IntegrationDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+                await Idempotent(http, db, idempotency, tenant, new { }, ct,
+                    () => service.DisableConnectionAsync(id, ct)))
+            .RequireAuthorization(ManagePolicy)
+            .WithName("DisableConnection")
+            .WithSummary("Stop new events and abandon pending ones, recording the reason.");
+
+        group.MapPost("/connections/{id:guid}/enable", async (
+                Guid id,
+                HttpContext http,
+                IntegrationService service,
+                IntegrationDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+                await Idempotent(http, db, idempotency, tenant, new { }, ct,
+                    () => service.EnableConnectionAsync(id, ct)))
+            .RequireAuthorization(ManagePolicy)
+            .WithName("EnableConnection")
+            .WithSummary("Re-enable a disabled connection. Abandoned events are not resurrected.");
+
         group.MapPost("/connections/{id:guid}/test", async (
                 Guid id, IntegrationService service, CancellationToken ct) =>
                 Results.Ok(await service.TestConnectionAsync(id, ct)))
@@ -98,10 +141,23 @@ public static class IntegrationEndpoints
                 IntegrationService service,
                 CancellationToken ct,
                 Guid? connectionId = null,
-                string? status = null) =>
-                Results.Ok(await service.ListEventsAsync(connectionId, status, ct)))
+                string? status = null,
+                string? eventType = null,
+                string? dedupeKey = null,
+                DateTimeOffset? from = null,
+                DateTimeOffset? to = null,
+                string? cursor = null,
+                int? limit = null) =>
+                Results.Ok(await service.ListEventsAsync(
+                    connectionId, status, eventType, dedupeKey, from, to, cursor, limit, ct)))
             .RequireAuthorization(ReadPolicy)
-            .WithName("ListEvents");
+            .WithName("ListEvents")
+            .WithSummary("Events newest first, cursor-paginated.")
+            .WithDescription(
+                "Filters: connectionId, status, eventType, dedupeKey (exact), from/to (createdAt, inclusive). " +
+                "limit is 1-200 (default 50). The response is { items, nextCursor }; pass nextCursor back as " +
+                "'cursor' for the next page. nextCursor is null on the last page. Pages stay stable while new " +
+                "events arrive because the cursor anchors on the last row returned.");
 
         group.MapGet("/events/{id:guid}", async (
                 Guid id, IntegrationService service, CancellationToken ct) =>
@@ -124,5 +180,24 @@ public static class IntegrationEndpoints
             .WithSummary("Reset a failed or abandoned event and re-queue it.");
 
         return app;
+    }
+
+    /// <summary>Idempotency-Key handling shared by the connection change endpoints.</summary>
+    private static async Task<IResult> Idempotent(
+        HttpContext http, IntegrationDbContext db, IdempotencyStore idempotency, TenantContext tenant,
+        object payload, CancellationToken ct, Func<Task<ConnectionResponse>> action)
+    {
+        var replay = await idempotency.TryReplayAsync(db, http.Request, tenant.TenantId, payload, ct);
+        if (replay is not null)
+        {
+            return Results.Content(replay.Body, "application/json", statusCode: replay.StatusCode);
+        }
+
+        var result = await action();
+
+        await idempotency.RecordAsync(
+            db, http.Request, tenant.TenantId, payload, StatusCodes.Status200OK, result, ct);
+
+        return Results.Ok(result);
     }
 }

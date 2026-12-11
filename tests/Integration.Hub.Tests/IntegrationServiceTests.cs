@@ -114,6 +114,50 @@ public class IntegrationServiceTests
         Assert.Equal(409, error.StatusCode);
     }
 
+    [Fact]
+    public async Task Disabling_abandons_pending_events_and_enabling_does_not_resurrect_them()
+    {
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+        var evt = await Service().EnqueueAsync(Event(connection.Id, "pay-run-1"), default);
+
+        var disabled = await Service().DisableConnectionAsync(connection.Id, default);
+        Assert.Equal(nameof(ConnectionStatus.Disabled), disabled.Status);
+
+        var abandoned = await Service().GetEventAsync(evt.Id, default);
+        Assert.Equal(nameof(EventStatus.Abandoned), abandoned.Status);
+        Assert.False(string.IsNullOrWhiteSpace(abandoned.LastError));
+
+        var error = await Assert.ThrowsAsync<ApiException>(() =>
+            Service().EnqueueAsync(Event(connection.Id, "pay-run-2"), default));
+        Assert.Equal(409, error.StatusCode);
+
+        await Service().EnableConnectionAsync(connection.Id, default);
+
+        Assert.Equal(nameof(EventStatus.Abandoned), (await Service().GetEventAsync(evt.Id, default)).Status);
+
+        await using var db = new IntegrationDbContext(_options, _tenant);
+        Assert.Equal(new[] { "disabled", "enabled" },
+            await db.ConnectionAudit.OrderBy(a => a.OccurredAt).Select(a => a.Action).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task Update_applies_create_validation_and_audits_the_change()
+    {
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() =>
+            Service().UpdateConnectionAsync(connection.Id, new UpdateConnectionRequest { BaseUrl = "ftp://x" }, default));
+        Assert.Equal(400, error.StatusCode);
+
+        var updated = await Service().UpdateConnectionAsync(
+            connection.Id, new UpdateConnectionRequest { DisplayName = "Renamed" }, default);
+        Assert.Equal("Renamed", updated.DisplayName);
+
+        await using var db = new IntegrationDbContext(_options, _tenant);
+        var audit = await db.ConnectionAudit.SingleAsync();
+        Assert.Equal(_tenant.UserId, audit.ChangedByUserId);
+    }
+
     /// <summary>What the dispatcher's claim UPDATE does before it calls the vendor.</summary>
     private async Task ClaimAsync(Guid eventId, DateTimeOffset at)
     {
@@ -136,6 +180,34 @@ public class IntegrationServiceTests
         BaseUrl = "https://api.xero.com",
         CredentialReference = "tenant-a/xero",
     };
+
+    [Fact]
+    public async Task Events_page_through_every_row_and_stay_stable_as_new_ones_arrive()
+    {
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+        for (var i = 0; i < 5; i++)
+        {
+            await Service().EnqueueAsync(Event(connection.Id, $"run-{i}"), default);
+        }
+
+        var first = await Service().ListEventsAsync(null, null, null, null, null, null, null, 2, default);
+        await Service().EnqueueAsync(Event(connection.Id, "run-late"), default);   // arrives mid-paging
+
+        var seen = first.Items.Select(e => e.DedupeKey).ToList();
+        var cursor = first.NextCursor;
+        while (cursor is not null)
+        {
+            var page = await Service().ListEventsAsync(null, null, null, null, null, null, cursor, 2, default);
+            seen.AddRange(page.Items.Select(e => e.DedupeKey));
+            cursor = page.NextCursor;
+        }
+
+        Assert.Equal(5, seen.Distinct().Count());
+        Assert.DoesNotContain("run-late", seen);
+
+        var byKey = await Service().ListEventsAsync(null, null, null, "run-3", null, null, null, null, default);
+        Assert.Single(byKey.Items);
+    }
 
     private static EnqueueEventRequest Event(Guid connectionId, string dedupeKey) => new()
     {

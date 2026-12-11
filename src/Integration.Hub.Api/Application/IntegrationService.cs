@@ -25,6 +25,15 @@ public sealed record CreateConnectionRequest
     public JsonElement? Settings { get; init; }
 }
 
+/// <summary>Every field is optional; only those present are changed.</summary>
+public sealed record UpdateConnectionRequest
+{
+    public string? DisplayName { get; init; }
+    public string? BaseUrl { get; init; }
+    public string? CredentialReference { get; init; }
+    public JsonElement? Settings { get; init; }
+}
+
 public sealed record EnqueueEventRequest
 {
     public Guid ConnectionId { get; init; }
@@ -43,6 +52,8 @@ public sealed record EventResponse(
     Guid Id, Guid TenantId, Guid ConnectionId, string EventType, string Status,
     string DedupeKey, int Attempts, DateTimeOffset? NextAttemptAt, string? LastError,
     DateTimeOffset? DeliveredAt, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+
+public sealed record EventPage(IReadOnlyList<EventResponse> Items, string? NextCursor);
 
 public sealed record AttemptResponse(
     Guid Id, int AttemptNumber, bool Succeeded, int? HttpStatusCode,
@@ -67,24 +78,8 @@ public sealed class IntegrationService(
                 string.Join(", ", Enum.GetNames<ConnectionKind>()));
         }
 
-        if (!Uri.TryCreate(request.BaseUrl, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-        {
-            throw ApiException.BadRequest("BaseUrl must be an absolute http or https URL.");
-        }
-
-        if (string.IsNullOrWhiteSpace(request.CredentialReference))
-        {
-            throw ApiException.BadRequest("CredentialReference is required.");
-        }
-
-        // Refuse anything that looks like a secret pasted into the reference
-        // field. The reference is a lookup key; the secret lives in the store.
-        if (request.CredentialReference.Length > 128)
-        {
-            throw ApiException.BadRequest(
-                "CredentialReference must be a lookup key, not a secret value.");
-        }
+        ValidateBaseUrl(request.BaseUrl);
+        ValidateCredentialReference(request.CredentialReference);
 
         if (string.IsNullOrWhiteSpace(request.Vendor))
         {
@@ -128,6 +123,132 @@ public sealed class IntegrationService(
         logger.LogInformation("integration.connection_created {ConnectionId} {Vendor} {Kind}",
             connection.Id, connection.Vendor, connection.Kind);
 
+        return ToResponse(connection);
+    }
+
+    /// <summary>Changes the editable fields that are present on the request.</summary>
+    public async Task<ConnectionResponse> UpdateConnectionAsync(
+        Guid id, UpdateConnectionRequest request, CancellationToken ct)
+    {
+        var connection = await LoadConnectionAsync(id, ct);
+        var changes = new Dictionary<string, object?>();
+
+        if (request.DisplayName is not null)
+        {
+            if (string.IsNullOrWhiteSpace(request.DisplayName))
+            {
+                throw ApiException.BadRequest("DisplayName cannot be blank.");
+            }
+
+            var displayName = WithinColumn(request.DisplayName.Trim(), "DisplayName", 128);
+            Track(changes, "DisplayName", connection.DisplayName, displayName);
+            connection.DisplayName = displayName;
+        }
+
+        if (request.BaseUrl is not null)
+        {
+            ValidateBaseUrl(request.BaseUrl);
+            var baseUrl = WithinColumn(request.BaseUrl.TrimEnd('/'), "BaseUrl", 512);
+            Track(changes, "BaseUrl", connection.BaseUrl, baseUrl);
+            connection.BaseUrl = baseUrl;
+        }
+
+        if (request.CredentialReference is not null)
+        {
+            ValidateCredentialReference(request.CredentialReference);
+            var reference = request.CredentialReference.Trim();
+            Track(changes, "CredentialReference", connection.CredentialReference, reference);
+            connection.CredentialReference = reference;
+        }
+
+        if (request.Settings is { } settings)
+        {
+            var raw = settings.GetRawText();
+            // Values are not recorded: settings can be large. The fact of the change is.
+            Track(changes, "Settings", connection.Settings, raw, recordValues: false);
+            connection.Settings = raw;
+        }
+
+        if (changes.Count == 0)
+        {
+            return ToResponse(connection);
+        }
+
+        connection.UpdatedAt = DateTimeOffset.UtcNow;
+        Audit(connection, "updated", changes);
+        await db.SaveChangesAsync(ct);
+
+        logger.LogInformation("integration.connection_updated {ConnectionId} {Fields}",
+            connection.Id, string.Join(",", changes.Keys));
+        return ToResponse(connection);
+    }
+
+    /// <summary>
+    /// Stops new events being enqueued and abandons everything still waiting,
+    /// with the reason recorded on each event.
+    /// </summary>
+    public async Task<ConnectionResponse> DisableConnectionAsync(Guid id, CancellationToken ct)
+    {
+        var connection = await LoadConnectionAsync(id, ct);
+
+        if (connection.Status == ConnectionStatus.Disabled)
+        {
+            return ToResponse(connection);
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var waiting = await db.Events
+            .Where(e => e.ConnectionId == connection.Id
+                && (e.Status == EventStatus.Pending || e.Status == EventStatus.Failed))
+            .ToListAsync(ct);
+
+        foreach (var evt in waiting)
+        {
+            evt.Status = EventStatus.Abandoned;
+            evt.NextAttemptAt = null;
+            evt.LastError = "Connection disabled; event abandoned.";
+            evt.UpdatedAt = now;
+        }
+
+        var previous = connection.Status;
+        connection.Status = ConnectionStatus.Disabled;
+        connection.UpdatedAt = now;
+
+        Audit(connection, "disabled", new Dictionary<string, object?>
+        {
+            ["Status"] = new { from = previous.ToString(), to = nameof(ConnectionStatus.Disabled) },
+            ["EventsAbandoned"] = waiting.Count,
+        });
+        await db.SaveChangesAsync(ct);
+
+        logger.LogInformation("integration.connection_disabled {ConnectionId} {Abandoned}",
+            connection.Id, waiting.Count);
+        return ToResponse(connection);
+    }
+
+    /// <summary>
+    /// Re-enables a connection as Pending, so it is probed again before it is
+    /// trusted. Events abandoned while it was disabled stay abandoned.
+    /// </summary>
+    public async Task<ConnectionResponse> EnableConnectionAsync(Guid id, CancellationToken ct)
+    {
+        var connection = await LoadConnectionAsync(id, ct);
+
+        if (connection.Status != ConnectionStatus.Disabled)
+        {
+            return ToResponse(connection);
+        }
+
+        connection.Status = ConnectionStatus.Pending;
+        connection.UpdatedAt = DateTimeOffset.UtcNow;
+
+        Audit(connection, "enabled", new Dictionary<string, object?>
+        {
+            ["Status"] = new { from = nameof(ConnectionStatus.Disabled), to = nameof(ConnectionStatus.Pending) },
+        });
+        await db.SaveChangesAsync(ct);
+
+        logger.LogInformation("integration.connection_enabled {ConnectionId}", connection.Id);
         return ToResponse(connection);
     }
 
@@ -242,8 +363,13 @@ public sealed class IntegrationService(
         return ToResponse(evt);
     }
 
-    public async Task<IReadOnlyList<EventResponse>> ListEventsAsync(
-        Guid? connectionId, string? status, CancellationToken ct)
+    /// <summary>
+    /// Newest-first keyset page over (CreatedAt, Id). The cursor is the last row
+    /// returned, so events arriving later sort ahead of it and never shift a page.
+    /// </summary>
+    public async Task<EventPage> ListEventsAsync(
+        Guid? connectionId, string? status, string? eventType, string? dedupeKey,
+        DateTimeOffset? from, DateTimeOffset? to, string? cursor, int? limit, CancellationToken ct)
     {
         var query = db.Events.AsNoTracking().AsQueryable();
 
@@ -264,8 +390,68 @@ public sealed class IntegrationService(
             query = query.Where(e => e.Status == parsed);
         }
 
-        var rows = await query.OrderByDescending(e => e.CreatedAt).Take(200).ToListAsync(ct);
-        return rows.Select(ToResponse).ToArray();
+        if (!string.IsNullOrWhiteSpace(eventType))
+        {
+            var type = eventType.Trim();
+            query = query.Where(e => e.EventType == type);
+        }
+
+        if (!string.IsNullOrWhiteSpace(dedupeKey))
+        {
+            var key = dedupeKey.Trim();
+            query = query.Where(e => e.DedupeKey == key);
+        }
+
+        if (from.HasValue)
+        {
+            query = query.Where(e => e.CreatedAt >= from.Value);
+        }
+
+        if (to.HasValue)
+        {
+            query = query.Where(e => e.CreatedAt <= to.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(cursor))
+        {
+            var (at, id) = DecodeCursor(cursor);
+            query = query.Where(e => e.CreatedAt < at || (e.CreatedAt == at && e.Id.CompareTo(id) < 0));
+        }
+
+        var size = Math.Clamp(limit ?? 50, 1, 200);
+        var rows = await query
+            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+            .Take(size + 1)
+            .ToListAsync(ct);
+
+        var hasMore = rows.Count > size;
+        if (hasMore)
+        {
+            rows.RemoveAt(size);
+        }
+
+        var next = hasMore ? EncodeCursor(rows[^1]) : null;
+        return new EventPage(rows.Select(ToResponse).ToArray(), next);
+    }
+
+    private static string EncodeCursor(IntegrationEvent e) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{e.CreatedAt.UtcTicks}|{e.Id}"))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static (DateTimeOffset At, Guid Id) DecodeCursor(string cursor)
+    {
+        try
+        {
+            var padded = cursor.Replace('-', '+').Replace('_', '/');
+            padded = padded.PadRight(padded.Length + (4 - padded.Length % 4) % 4, '=');
+            var parts = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(padded)).Split('|');
+            return (new DateTimeOffset(long.Parse(parts[0]), TimeSpan.Zero), Guid.Parse(parts[1]));
+        }
+        catch (Exception ex) when (ex is FormatException or IndexOutOfRangeException
+                                       or ArgumentException or OverflowException)
+        {
+            throw ApiException.BadRequest("Invalid cursor.");
+        }
     }
 
     public async Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct) =>
@@ -326,6 +512,52 @@ public sealed class IntegrationService(
     private async Task<IntegrationEvent> LoadEventAsync(Guid id, CancellationToken ct) =>
         await db.Events.FirstOrDefaultAsync(e => e.Id == id, ct)
         ?? throw ApiException.NotFound($"Event {id} was not found.");
+
+    private static void ValidateBaseUrl(string baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw ApiException.BadRequest("BaseUrl must be an absolute http or https URL.");
+        }
+    }
+
+    private static void ValidateCredentialReference(string reference)
+    {
+        if (string.IsNullOrWhiteSpace(reference))
+        {
+            throw ApiException.BadRequest("CredentialReference is required.");
+        }
+
+        // Refuse anything that looks like a secret pasted into the reference
+        // field. The reference is a lookup key; the secret lives in the store.
+        if (reference.Length > 128)
+        {
+            throw ApiException.BadRequest(
+                "CredentialReference must be a lookup key, not a secret value.");
+        }
+    }
+
+    private static void Track(
+        Dictionary<string, object?> changes, string field, string from, string to, bool recordValues = true)
+    {
+        if (from == to)
+        {
+            return;
+        }
+
+        changes[field] = recordValues ? new { from, to } : new { changed = true };
+    }
+
+    private void Audit(IntegrationConnection connection, string action, Dictionary<string, object?> changes) =>
+        db.ConnectionAudit.Add(new ConnectionAuditEntry
+        {
+            TenantId = connection.TenantId,
+            ConnectionId = connection.Id,
+            Action = action,
+            Changes = JsonSerializer.Serialize(changes),
+            ChangedByUserId = tenant.UserId,
+        });
 
     /// <summary>
     /// Holds a field to its column size, so an overlong value is the caller's

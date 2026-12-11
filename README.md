@@ -47,6 +47,13 @@ with `AllowAnonymous`.
 | `GET` | `/api/v1/integrations/events/{id}/attempts` | `integrations:read` |
 | `POST` | `/api/v1/integrations/events/{id}/replay` | `integrations:manage` |
 
+`GET /events` is newest first and cursor-paginated. Filters: `connectionId`,
+`status`, `eventType`, `dedupeKey`, `from` / `to` (on `createdAt`). `limit` is
+1-200 (default 50). The response is `{ "items": [...], "nextCursor": "..." }`;
+send `nextCursor` back as `cursor` for the next page (`null` on the last page).
+Pages stay stable while new events arrive. This replaces the old bare array
+capped at 200 rows.
+
 `POST /events` returns **202 Accepted**, not 201 — the event is recorded, not
 yet delivered.
 
