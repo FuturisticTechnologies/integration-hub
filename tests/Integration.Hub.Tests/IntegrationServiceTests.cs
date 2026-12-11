@@ -181,6 +181,34 @@ public class IntegrationServiceTests
         CredentialReference = "tenant-a/xero",
     };
 
+    [Fact]
+    public async Task Events_page_through_every_row_and_stay_stable_as_new_ones_arrive()
+    {
+        var connection = await Service().CreateConnectionAsync(Xero(), default);
+        for (var i = 0; i < 5; i++)
+        {
+            await Service().EnqueueAsync(Event(connection.Id, $"run-{i}"), default);
+        }
+
+        var first = await Service().ListEventsAsync(null, null, null, null, null, null, null, 2, default);
+        await Service().EnqueueAsync(Event(connection.Id, "run-late"), default);   // arrives mid-paging
+
+        var seen = first.Items.Select(e => e.DedupeKey).ToList();
+        var cursor = first.NextCursor;
+        while (cursor is not null)
+        {
+            var page = await Service().ListEventsAsync(null, null, null, null, null, null, cursor, 2, default);
+            seen.AddRange(page.Items.Select(e => e.DedupeKey));
+            cursor = page.NextCursor;
+        }
+
+        Assert.Equal(5, seen.Distinct().Count());
+        Assert.DoesNotContain("run-late", seen);
+
+        var byKey = await Service().ListEventsAsync(null, null, null, "run-3", null, null, null, null, default);
+        Assert.Single(byKey.Items);
+    }
+
     private static EnqueueEventRequest Event(Guid connectionId, string dedupeKey) => new()
     {
         ConnectionId = connectionId,
